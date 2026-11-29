@@ -187,15 +187,23 @@ class PortableCommands(unittest.TestCase):
 class NativeABI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not shutil.which("cmake"):
-            raise unittest.SkipTest("CMake and a native C compiler are needed for the Steam ABI fixture")
+        cmake = shutil.which("cmake")
+        cc = shutil.which("cc") if sys.platform.startswith("linux") else None
+        if not (cmake or cc):
+            raise unittest.SkipTest("CMake or a Linux C compiler is needed for the Steam ABI fixture")
         cls.temporary = tempfile.TemporaryDirectory(prefix="steam-abi-test-")
         cls.addClassCleanup(cls.temporary.cleanup)
         root = Path(cls.temporary.name)
-        (root / "CMakeLists.txt").write_text('cmake_minimum_required(VERSION 3.16)\nproject(SteamABIFixture C)\nadd_library(steam_stub SHARED "' + (ROOT / "tests/fixtures/steam_stub.c").as_posix() + '")\n')
-        subprocess.run(["cmake", "-S", str(root), "-B", str(root / "build")], check=True, capture_output=True)
-        subprocess.run(["cmake", "--build", str(root / "build"), "--config", "Release"], check=True, capture_output=True)
-        candidates = [p for p in (root / "build").rglob("*steam_stub*") if p.suffix in {".so", ".dll", ".dylib"}]
+        source = ROOT / "tests/fixtures/steam_stub.c"
+        if cmake:
+            (root / "CMakeLists.txt").write_text('cmake_minimum_required(VERSION 3.16)\nproject(SteamABIFixture C)\nadd_library(steam_stub SHARED "' + source.as_posix() + '")\n')
+            subprocess.run([cmake, "-S", str(root), "-B", str(root / "build")], check=True, capture_output=True)
+            subprocess.run([cmake, "--build", str(root / "build"), "--config", "Release"], check=True, capture_output=True)
+            candidates = [p for p in (root / "build").rglob("*steam_stub*") if p.suffix in {".so", ".dll", ".dylib"}]
+        else:
+            library = root / "libsteam_stub.so"
+            subprocess.run([cc, "-shared", "-fPIC", "-o", str(library), str(source)], check=True, capture_output=True)
+            candidates = [library]
         assert len(candidates) == 1, candidates
         cls.library = candidates[0]
         cls.api = C.CDLL(str(cls.library))
@@ -212,6 +220,42 @@ class NativeABI(unittest.TestCase):
         loader = patch.object(desktop.C, "CDLL", return_value=self.api)
         loader.start()
         self.addCleanup(loader.stop)
+
+    def test_listing_cli_reports_partial_confirmation_and_unattempted_changes(self):
+        # Run the real CLI and isolated worker; only the cached Steam ABI library is fake.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for filename in ("desktop.py", "publisher.py", "content_files.py"):
+                shutil.copyfile(ROOT / filename, root / filename)
+            platform = steam_runtime.runtime_platform()
+            member, pinned_digest = steam_runtime.RUNTIMES[platform]
+            cache = root / "cache"
+            library = cache / steam_runtime.VERSION / member
+            library.parent.mkdir(parents=True)
+            shutil.copyfile(self.library, library)
+            runtime_source = (ROOT / "steam_runtime.py").read_text(encoding="utf-8")
+            (root / "steam_runtime.py").write_text(
+                runtime_source.replace(pinned_digest, hashlib.sha256(library.read_bytes()).hexdigest()), encoding="utf-8")
+            description = root / "description.txt"
+            description.write_text("private description canary", encoding="utf-8")
+            args = [sys.executable, str(root / "desktop.py"), "listing", "--app-id", "440",
+                    "--item-id", "1234", "--offline", "--runtime-dir", str(cache), "--title", "private title canary",
+                    "--description-file", str(description), "--unrequire", "9", "--require", "11",
+                    "--require", "22", "--require", "33"]
+            for mode, reason in (("reject", "lacks permission"), ("wrong-id", "different required-item change")):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(args, cwd=root, env={**os.environ, "WORKSHOP_TEST_DEPENDENCY_FAILURE": mode},
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("Workshop item 1234", result.stderr)
+                    self.assertIn("Confirmed: title and description, remove required item 9, add required item 11", result.stderr)
+                    self.assertIn("Not confirmed: add required item 22", result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertIn("Not attempted: add required item 33", result.stderr)
+                    self.assertNotIn("private title canary", result.stderr)
+                    self.assertNotIn("private description canary", result.stderr)
+                    self.assertNotIn("Updated Workshop", result.stderr)
 
     def test_native_ffi_preserves_app_item_unicode_and_content_only_update(self):
         steam = desktop.Steam(self.library, 440)

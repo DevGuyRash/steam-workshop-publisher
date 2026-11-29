@@ -141,6 +141,21 @@ class Steam:
             raise RuntimeError("Steam confirmed a different required-item change; inspect Workshop before retrying")
 
 
+class WorkshopChangeError(RuntimeError):
+    """A listing mutation was attempted, but not all changes were confirmed."""
+
+
+def planned_changes(content, title, description, require, unrequire):
+    fields = [name for name, value in (("content", content), ("title", title), ("description", description))
+              if value is not None]
+    if fields:
+        yield (" and ".join(fields), None, None)
+    for add, children in ((False, unrequire), (True, require)):
+        verb = "add" if add else "remove"
+        for child in children:
+            yield (f"{verb} required item {child}", add, child)
+
+
 def run(app_id: str, *, content: Path | None = None, item_id: str | None = None, notes: str = "",
         runtime: Path | None = None, offline: bool = False, timeout: float = 180, description: str | None = None,
         title: str | None = None, require: tuple[str, ...] = (), unrequire: tuple[str, ...] = ()) -> dict:
@@ -212,7 +227,21 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                 raise RuntimeError("Desktop Steam helper failed without a valid result. No SteamCMD fallback was attempted")
             result = json.loads(messages[0])
             if returncode != 0 or not result.get("ok"):
-                raise RuntimeError(result.get("error", "Desktop Steam failed. No SteamCMD fallback was attempted"))
+                error = result.get("error", "Desktop Steam failed. No SteamCMD fallback was attempted")
+                if require or unrequire:
+                    labels = [label for label, _, _ in planned_changes(content, title, description, require, unrequire)]
+                    count = result.get("confirmed_changes")
+                    if type(count) is int and 0 <= count < len(labels):
+                        confirmed = ", ".join(labels[:count]) or "none"
+                        remaining = ", ".join(labels[count + 1:]) or "none"
+                        raise WorkshopChangeError(
+                            f"Workshop item {item_id} update incomplete.\n"
+                            f"Confirmed: {confirmed}\n"
+                            f"Not confirmed: {labels[count]} ({error})\n"
+                            f"Not attempted: {remaining}\n"
+                            "Check the item in Steam before retrying."
+                        )
+                raise RuntimeError(error)
             return result
     finally:
         for signum, handler in previous.items():
@@ -221,6 +250,7 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
 
 def worker(request: Path, runtime: Path):
     steam = None
+    confirmed_changes = None
     try:
         data = json.loads(request.read_text(encoding="utf-8"))
         app_id = int(positive_id(data["app_id"], 32, "Steam application"))
@@ -229,18 +259,19 @@ def worker(request: Path, runtime: Path):
         changes = {"require": data.get("require") or [], "unrequire": data.get("unrequire") or []}
         if content is not None or title is not None or description is not None or changes["require"] or changes["unrequire"]:
             item_id = int(positive_id(data["item_id"], 64, "Workshop updates"))
-            if content is not None or title is not None or description is not None:
-                steam.upload(app_id, item_id, Path(content) if content is not None else None, data["notes"], data["timeout"],
-                             description, title)
-            for child in changes["unrequire"]:
-                steam.dependency(item_id, int(child), False, data["timeout"])
-            for child in changes["require"]:
-                steam.dependency(item_id, int(child), True, data["timeout"])
+            confirmed_changes = 0
+            for _, add, child in planned_changes(content, title, description, **changes):
+                if add is None:
+                    steam.upload(app_id, item_id, Path(content) if content is not None else None, data["notes"],
+                                 data["timeout"], description, title)
+                else:
+                    steam.dependency(item_id, int(child), add, data["timeout"])
+                confirmed_changes += 1
         result = {"ok": True, "backend": "desktop", "app_id": str(app_id), "uploaded": content is not None,
                   "listing": title is not None or description is not None, **changes}
         code = 0
     except (ValueError, OSError, RuntimeError, AttributeError) as error:
-        result, code = {"ok": False, "error": str(error)}, 1
+        result, code = {"ok": False, "error": str(error), "confirmed_changes": confirmed_changes}, 1
     finally:
         if steam is not None:
             steam.close()
@@ -285,6 +316,8 @@ def main():
         else:
             run(args.app_id, runtime=args.runtime_dir, offline=args.offline)
             print(f"Desktop Steam is online and ready for app {args.app_id}. No upload or separate login was attempted")
+    except WorkshopChangeError as error:
+        parser.exit(1, f"{error}\n")
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Desktop Steam unavailable: {error}\n")
 

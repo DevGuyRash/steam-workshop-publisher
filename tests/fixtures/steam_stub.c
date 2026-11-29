@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -75,7 +76,11 @@ API bool SteamAPI_ISteamUtils_GetAPICallResult(void *self,uint64_t call,void *bu
         if (expected!=last_kind || size!=(int)sizeof(DependencyResult)) return false;
         DependencyResult *dependency=(DependencyResult *)buffer;
         *failed=false;
-        dependency->result=mode==16 ? 15 : 1; dependency->item=last_parent; dependency->child=mode==17 ? last_child+1 : last_child;
+        const char *fail = getenv("WORKSHOP_TEST_DEPENDENCY_FAILURE");
+        bool fail_child = fail != NULL && last_child == 22;
+        dependency->result = (mode == 16 || (fail_child && strcmp(fail, "reject") == 0)) ? 15 : 1;
+        dependency->item = last_parent;
+        dependency->child = (mode == 17 || (fail_child && strcmp(fail, "wrong-id") == 0)) ? last_child + 1 : last_child;
         return true;
     }
     if (expected!=3404 || size!=(int)sizeof(UpdateResult)) return false;
