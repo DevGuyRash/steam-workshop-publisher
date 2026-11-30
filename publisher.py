@@ -25,6 +25,7 @@ if MAX_BYTES < 1:
     raise ValueError("WORKSHOP_MAX_BYTES must be positive")
 MAX_FILES = 10000
 MAX_RELEASE_NOTES_BYTES = 65536
+TEMP_ENV = ("TMPDIR", "TEMP", "TMP")
 
 
 @dataclass(frozen=True)
@@ -293,7 +294,8 @@ def checked_stage(stage: Path) -> tuple[Mod, str]:
     return mod, metadata["tag"]
 
 
-def send_to_steam(vdf_path: Path, item_id: str, steamcmd_dir: Path, username: str, timeout: float = 180) -> None:
+def send_to_steam(vdf_path: Path, item_id: str, steamcmd_dir: Path, username: str, timeout: float = 180, *,
+                  scratch: Path | None = None) -> None:
     if not sys.platform.startswith("linux"):
         raise ValueError("The SteamCMD backend is Linux-only. Use desktop Steam on Windows or macOS, or the explicit GitHub workflow")
     if not re.fullmatch(r"[A-Za-z0-9_@.\-]{1,64}", username):
@@ -304,6 +306,8 @@ def send_to_steam(vdf_path: Path, item_id: str, steamcmd_dir: Path, username: st
     env = {key: value for key, value in os.environ.items()
            if key not in {"GH_TOKEN", "GITHUB_TOKEN", "SOURCE_RELEASES_TOKEN", "STEAM_SESSION_KEY"}}
     env["HOME"] = str(launcher.parent)
+    if scratch is not None:
+        env.update({key: str(scratch) for key in TEMP_ENV})
     # The supported SteamCMD launcher is POSIX/Linux. Record cancellation rather
     # than raising inside Popen, so a signal cannot lose an already-spawned child.
     cancelled = None
@@ -318,7 +322,7 @@ def send_to_steam(vdf_path: Path, item_id: str, steamcmd_dir: Path, username: st
     try:
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, cancel)
-        with tempfile.TemporaryFile(mode="w+b") as log:
+        with tempfile.TemporaryFile(mode="w+b", dir=scratch) as log:
             if cancelled is not None:
                 return
             try:
@@ -377,6 +381,20 @@ def add_backend_arguments(parser) -> None:
     parser.add_argument("--offline", action="store_true", help="Do not download the desktop runtime; Steam must still be online")
 
 
+def steamcmd_scratch(stage: Path) -> tempfile.TemporaryDirectory:
+    stage = stage.resolve()
+    # tempfile.gettempdir() probes with writes; resolve and exclude the stage before trying any directory.
+    for root in (*(os.environ.get(key) for key in TEMP_ENV), "/tmp", "/var/tmp", "/usr/tmp", str(stage.parent)):
+        if root:
+            try:
+                directory = Path(root).resolve()
+                if not directory.is_relative_to(stage):
+                    return tempfile.TemporaryDirectory(prefix="workshop-steamcmd-", dir=directory)
+            except (OSError, RuntimeError):
+                continue
+    raise OSError("No usable SteamCMD temporary directory outside the checked stage; set TMPDIR to a writable directory outside it")
+
+
 def publish_content(content: Path, app_id: str, item_id: str, notes: str, vdf_path: Path, *,
                     backend: str | None = None, steamcmd_dir: Path | None = None, username: str | None = None,
                     runtime_dir: Path | None = None, offline: bool = False, timeout: float = 180,
@@ -402,12 +420,17 @@ def publish_content(content: Path, app_id: str, item_id: str, notes: str, vdf_pa
         if not account_file.is_file():
             raise ValueError("Run just login in your own terminal before explicit SteamCMD publishing")
         username = account_file.read_text(encoding="utf-8").strip()
-    print("Using a separate SteamCMD login; this may replace another Steam client or game session.", flush=True)
-    if description is not None:
-        # The checked stage stays as it was; the description travels in its own build file.
-        vdf_path = vdf_path.with_name("upload-description.vdf")
-        vdf_path.write_text(workshop_vdf(app_id, item_id, content, notes, description), encoding="utf-8")
-    send_to_steam(vdf_path, item_id, steamcmd_dir, username, timeout=timeout)
+    # SteamCMD can rewrite its input VDF. Keep that file outside the checked stage
+    # and alive until send_to_steam returns or stops its helper.
+    with steamcmd_scratch(vdf_path.parent) as temporary:
+        scratch = Path(temporary)
+        build = scratch / "upload.vdf"
+        if description is None:
+            build.write_bytes(vdf_path.read_bytes())
+        else:
+            build.write_text(workshop_vdf(app_id, item_id, content.absolute(), notes, description), encoding="utf-8")
+        print("Using a separate SteamCMD login; this may replace another Steam client or game session.", flush=True)
+        send_to_steam(build, item_id, steamcmd_dir, username, timeout=timeout, scratch=scratch)
 
 
 def upload(stage: Path, steamcmd_dir: Path | None = None, username: str | None = None, *,
