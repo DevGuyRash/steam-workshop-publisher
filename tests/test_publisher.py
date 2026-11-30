@@ -66,9 +66,9 @@ else:
             "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "files": files}))
         (self.assets / "release-notes.txt").write_text('Read "books".\nPath C:\\books\n')
 
-    def run_cli(self, *args, success=True):
+    def run_cli(self, *args, success=True, cwd=None):
         result = subprocess.run([sys.executable, str(ROOT / "publisher.py"), *args],
-            env=self.env, capture_output=True, text=True, timeout=15)
+            cwd=cwd, env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -76,16 +76,22 @@ else:
         return self.run_cli("prepare", "--source", "exampleowner/examplemod", "--tag", "v0.1.1", "--out", str(self.stage),
                             *extra, success=success)
 
-    def steam(self, message="Success. Published item 1234567890.", exit_code=0):
+    def steam(self, message="Success. Published item 1234567890.", exit_code=0, *, rewrite_vdf=False):
         steam = self.root / "steamcmd"
         steam.mkdir(exist_ok=True)
         launcher = steam / "steamcmd.sh"
         launcher.write_text(f'''#!/usr/bin/env python3
 import json, os, pathlib, sys
+vdf = pathlib.Path(sys.argv[sys.argv.index("+workshop_build_item") + 1])
+build = vdf.read_bytes()
 pathlib.Path(os.environ["FIXTURES"], "steam-call.json").write_text(json.dumps({{
     "args": sys.argv[1:], "stdin_eof": sys.stdin.read() == "", "home": os.environ["HOME"],
-    "secret_present": any(key in os.environ for key in ["GH_TOKEN", "SOURCE_RELEASES_TOKEN", "STEAM_SESSION_KEY"])
+    "secret_present": any(key in os.environ for key in ["GH_TOKEN", "SOURCE_RELEASES_TOKEN", "STEAM_SESSION_KEY"]),
+    "build": build.decode("utf-8"),
+    "temp_dirs": [os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")]
 }}))
+if {rewrite_vdf!r}:
+    vdf.write_bytes(build + b"\\n")
 print({message!r})
 sys.exit({exit_code})
 ''')
@@ -146,14 +152,72 @@ sys.exit({exit_code})
 
     def test_upload_uses_noninteractive_existing_item_and_hides_secrets_from_steam(self):
         self.prepare()
+        staged_config = self.stage / "upload.vdf"
+        original = staged_config.read_bytes()
         self.env.update(GH_TOKEN="github-secret-canary", SOURCE_RELEASES_TOKEN="reader-canary", STEAM_SESSION_KEY="age-canary")
-        self.upload(self.steam())
+        self.upload(self.steam(rewrite_vdf=True))
         call = json.loads((self.root / "steam-call.json").read_text())
+        build = Path(call["args"][-2])
         self.assertEqual(call["args"], ["+@ShutdownOnFailedCommand", "1", "+@NoPromptForPassword", "1",
-            "+login", "test_account", "+workshop_build_item", str(self.stage / "upload.vdf"), "+quit"])
+            "+login", "test_account", "+workshop_build_item", str(build), "+quit"])
         self.assertTrue(call["stdin_eof"])
         self.assertFalse(call["secret_present"])
         self.assertEqual(call["home"], str(self.root / "steamcmd"))
+        self.assertEqual(call["build"].encode("utf-8"), original)
+        self.assertEqual(staged_config.read_bytes(), original, "SteamCMD can rewrite its input VDF")
+        self.assertTrue(build.is_absolute())
+        self.assertFalse(build.is_relative_to(self.stage))
+        self.assertFalse(build.parent.exists())
+
+    def test_release_description_upload_failure_leaves_checked_stage_reusable(self):
+        self.prepare()
+        def staged_files():
+            return {path.relative_to(self.stage): path.read_bytes() for path in self.stage.rglob("*") if path.is_file()}
+        original = staged_files()
+        description = self.root / "description.txt"
+        description.write_bytes(b"[b]Updated[/b]\r\nSecond line")
+        steam = self.steam("ERROR! simulated SteamCMD failure", 1)
+        args = ("upload", "--stage", self.stage.name, "--backend", "steamcmd", "--steamcmd-dir", str(steam),
+                "--username", "test_account", "--description-file", str(description))
+        marker = self.root / "steam-call.json"
+        failure = self.run_cli(*args, cwd=self.root, success=False)
+        self.assertIn("SteamCMD upload failed", failure)
+        with self.subTest("failed attempt"):
+            call = json.loads(marker.read_text())
+            self.assertEqual(staged_files(), original)
+            self.assertFalse(Path(call["args"][-2]).parent.exists())
+        marker.unlink()
+        self.steam(rewrite_vdf=True)
+        output = self.run_cli(*args, cwd=self.root)
+        self.assertIn("Published v0.1.1 to existing Workshop item 1234567890", output)
+        call = json.loads(marker.read_text())
+        self.assertIn('"description" "[b]Updated[/b]\\nSecond line"', call["build"])
+        self.assertIn(f'"contentfolder" "{self.stage / "Contents"}"', call["build"])
+        self.assertEqual(staged_files(), original)
+        self.assertFalse(Path(call["args"][-2]).parent.exists())
+
+    def test_upload_avoids_temp_directories_in_the_checked_stage(self):
+        self.prepare()
+        external = self.root / "external-temp"
+        external.mkdir()
+        alias = self.root / "stage-alias"
+        alias.symlink_to(self.stage / "Contents", target_is_directory=True)
+        description = self.root / "description.txt"
+        description.write_text("Replacement description", encoding="utf-8")
+        steam = self.steam(rewrite_vdf=True)
+        for preferred, fallback, use_description in ((self.stage / "Contents", self.stage, False), (alias, external, True)):
+            with self.subTest(use_description=use_description):
+                self.env.update(TMPDIR=str(preferred), TEMP=str(self.stage), TMP=str(fallback))
+                extra = ("--description-file", str(description)) if use_description else ()
+                self.run_cli("upload", "--stage", str(self.stage), "--backend", "steamcmd",
+                             "--steamcmd-dir", str(steam), "--username", "test_account", *extra)
+                call = json.loads((self.root / "steam-call.json").read_text())
+                build = Path(call["args"][-2]).resolve()
+                self.assertFalse(build.is_relative_to(self.stage.resolve()))
+                self.assertEqual(call["temp_dirs"], [str(build.parent)] * 3)
+                self.assertFalse(build.parent.exists())
+                if use_description:
+                    self.assertEqual(build.parent.parent, external.resolve())
 
     def test_failed_or_wrong_item_upload_never_prints_steam_output(self):
         self.prepare()
