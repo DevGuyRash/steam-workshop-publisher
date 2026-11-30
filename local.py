@@ -38,8 +38,15 @@ def main() -> None:
     retained = False
     try:
         stage = work / "stage"
-        subprocess.run([sys.executable, str(root / "publisher.py"), "prepare", "--source", args.source,
-                        "--tag", args.tag, "--out", str(stage)], check=True)
+        try:
+            subprocess.run([sys.executable, str(root / "publisher.py"), "prepare", "--source", args.source,
+                            "--tag", args.tag, "--out", str(stage)], check=True)
+        except subprocess.CalledProcessError as error:
+            # Prepare has already written its diagnostic to the inherited stderr.
+            if error.returncode < 0:
+                signal = -error.returncode
+                parser.exit(128 + signal, f"Publisher stopped: release preparation was terminated by signal {signal}\n")
+            parser.exit(error.returncode)
         if args.publish:
             print(f"Upload snapshot: {work}", flush=True)
             retained = True

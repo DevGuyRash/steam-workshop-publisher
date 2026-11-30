@@ -98,6 +98,16 @@ class PortableCommands(unittest.TestCase):
         manifest = json.loads((output / "manifest.json").read_text())
         self.assertEqual(manifest["files"]["Contents/example.txt"], hashlib.sha256(b"portable content").hexdigest())
 
+    def test_local_release_rejection_preserves_child_diagnostic_without_traceback(self):
+        temporary = self.root / "scratch"
+        temporary.mkdir()
+        with patch.dict(os.environ, dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(temporary))):
+            result = self.cli("local.py", "exampleowner/examplemod", "v1.2.3-rc.1")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "Publisher stopped: Tags must use stable vMAJOR.MINOR.PATCH\n")
+        self.assertEqual(list(temporary.iterdir()), [])
+
     def test_package_notes_file_preserves_bytes_at_limit(self):
         notes = self.root / "notes.txt"
         data = ("é" * 32766).encode("utf-8") + b"\r!\r\n"
