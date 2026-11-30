@@ -1,0 +1,173 @@
+"""Test the actual init CLI with deterministic local write and install failures."""
+
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "init_config.py"
+CONFIG = "workshop-publisher.json"
+FAULT_DRIVER = r"""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+fault, *arguments = sys.argv[1:]
+script, repository, _, item_id = arguments
+sys.argv = arguments
+sys.path.insert(0, str(Path(script).parent))
+original_open = Path.open
+install_name = "rename" if os.name == "nt" else "link"
+original_install = getattr(os, install_name)
+
+@contextmanager
+def interrupted_open(path, *args, **kwargs):
+    mode = args[0] if args else kwargs.get("mode", "r")
+    with original_open(path, *args, **kwargs) as stream:
+        if path.name == "workshop-publisher.json" and mode in ("x", "w"):
+            interrupted_write = stream.write
+            def write(data):
+                interrupted_write(data[:12])
+                stream.flush()
+                raise OSError("injected interrupted write")
+            stream.write = write
+        yield stream
+
+def race_install(staged, destination):
+    assert not Path(destination).exists()
+    assert json.loads(Path(staged).read_text(encoding="utf-8"))["item_id"] == item_id
+    gate = Path(repository).parent / "race"
+    (gate / str(os.getpid())).touch()
+    deadline = time.monotonic() + 8
+    while len(list(gate.iterdir())) < 2:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("init peer never reached atomic installation")
+        time.sleep(0.02)
+    return original_install(staged, destination)
+
+patches = {
+    "write": patch.object(Path, "open", interrupted_open),
+    "sync": patch.object(os, "fsync", side_effect=OSError("injected sync failure")),
+    "parent": patch.object(tempfile, "mkdtemp", side_effect=PermissionError("injected staging permission error")),
+    "install": patch.object(os, install_name, side_effect=PermissionError("injected install permission error")),
+    "race": patch.object(os, install_name, race_install),
+}
+with patches[fault]:
+    runpy.run_path(script, run_name="__main__")
+"""
+
+
+class InitConfigCLI(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.repo = self.root / "mod-repo"
+        self.repo.mkdir()
+        self.config = self.repo / CONFIG
+
+    def command(self, item="1234", *, fault=None, repository=None):
+        entry = [str(SCRIPT)] if fault is None else ["-c", FAULT_DRIVER, fault, str(SCRIPT)]
+        return [sys.executable, "-B", *entry, str(repository or self.repo), "ExampleMod", item]
+
+    def init(self, item="1234", **options):
+        return subprocess.run(self.command(item, **options), capture_output=True, text=True, timeout=15)
+
+    def assert_config(self, item="1234"):
+        self.assertEqual(list(self.repo.iterdir()), [self.config])
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), {
+            "mod_id": "ExampleMod", "item_id": item,
+            "archive": "ExampleMod-{version}.zip", "app_id": "108600",
+        })
+
+    def test_normal_init_and_matching_retry(self):
+        result = self.init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Created", result.stdout)
+        self.assert_config()
+        before = self.config.read_bytes()
+        result = self.init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already match", result.stdout)
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_interrupted_first_write_or_sync_leaves_no_config_and_retry_succeeds(self):
+        for fault, message in (("write", "injected interrupted write"), ("sync", "injected sync failure")):
+            with self.subTest(fault=fault):
+                result = self.init(fault=fault)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(list(self.repo.iterdir()), [])
+        result = self.init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_config()
+
+    def test_invalid_existing_config_is_not_replaced_and_names_the_file(self):
+        for original in (b'{ "mod_id"', b"\xff"):
+            with self.subTest(original=original):
+                self.config.write_bytes(original)
+                result = self.init()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(CONFIG, result.stderr)
+                self.assertIn("review", result.stderr.lower())
+                self.assertEqual(list(self.repo.iterdir()), [self.config])
+                self.assertEqual(self.config.read_bytes(), original)
+
+    def test_unavailable_parent_and_install_leave_no_output_and_retry(self):
+        missing = self.root / "missing"
+        result = self.init(repository=missing)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("existing mod repository", result.stderr)
+        self.assertFalse(missing.exists())
+        for fault in ("parent", "install"):
+            with self.subTest(fault=fault):
+                result = self.init(fault=fault)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("permission error", result.stderr)
+                self.assertEqual(list(self.repo.iterdir()), [])
+        result = self.init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_config()
+
+    def race(self, *items):
+        gate = self.root / "race"
+        gate.mkdir()
+        with ExitStack() as stack:
+            processes = [stack.enter_context(subprocess.Popen(self.command(item, fault="race"),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)) for item in items]
+            try:
+                results = [process.communicate(timeout=15) for process in processes]
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+        self.assertEqual(len(list(gate.iterdir())), 2, results)
+        return [(process.returncode, stdout, stderr) for process, (stdout, stderr) in zip(processes, results)]
+
+    def test_concurrent_identical_configs_both_succeed(self):
+        results = self.race("1234", "1234")
+        self.assertEqual([result[0] for result in results], [0, 0], results)
+        self.assertEqual(sum("Created" in result[1] for result in results), 1)
+        self.assertEqual(sum("already match" in result[1] for result in results), 1)
+        self.assert_config()
+
+    def test_concurrent_conflicting_configs_never_overwrite_winner(self):
+        items = ("1234", "5678")
+        results = self.race(*items)
+        self.assertEqual(sorted(result[0] for result in results), [0, 1], results)
+        for item, (status, stdout, stderr) in zip(items, results):
+            if status == 0:
+                self.assertIn("Created", stdout)
+                self.assert_config(item)
+            else:
+                self.assertIn("instead of overwriting", stderr)
