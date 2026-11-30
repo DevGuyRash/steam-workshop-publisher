@@ -102,6 +102,6 @@ if __name__ == "__main__":
     try:
         build(args.content, args.id, args.version,
               args.out or Path(".local/packages") / f"{args.id}-{args.version}",
-              args.notes_file.read_text(encoding="utf-8") if args.notes_file else f"Release v{args.version}\n")
+              args.notes_file.read_bytes().decode("utf-8") if args.notes_file else f"Release v{args.version}\n")
     except (ValueError, OSError) as error:
         parser.exit(1, str(error) + "\n")

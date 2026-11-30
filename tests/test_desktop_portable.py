@@ -98,6 +98,24 @@ class PortableCommands(unittest.TestCase):
         manifest = json.loads((output / "manifest.json").read_text())
         self.assertEqual(manifest["files"]["Contents/example.txt"], hashlib.sha256(b"portable content").hexdigest())
 
+    def test_package_notes_file_preserves_bytes_at_limit(self):
+        notes = self.root / "notes.txt"
+        data = ("é" * 32766).encode("utf-8") + b"\r!\r\n"
+        notes.write_bytes(data)
+        output = self.root / "package"
+        result = self.cli("package.py", self.content, "ExampleMod", "1.2.3", "--notes-file", notes, "--out", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((output / "release-notes.txt").read_bytes(), data)
+
+    def test_package_notes_file_rejects_oversize_crlf_before_output(self):
+        notes = self.root / "notes.txt"
+        notes.write_bytes(b"x" * 65535 + b"\r\n")
+        output = self.root / "new" / "package"
+        result = self.cli("package.py", self.content, "ExampleMod", "1.2.3", "--notes-file", notes, "--out", output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Release change notes exceed the supported size", result.stderr)
+        self.assertFalse(output.parent.exists())
+
     def test_default_auto_fails_without_a_runtime_and_never_uses_cached_steamcmd(self):
         steam = self.root / "steamcmd"
         steam.mkdir()
