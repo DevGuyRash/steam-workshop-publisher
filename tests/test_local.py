@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -62,8 +63,36 @@ class LocalRelease(unittest.TestCase):
     def test_preparation_failure_cleans_its_snapshot_without_starting_a_backend(self):
         self.fixture.latest(prerelease=True)
         with patch.object(desktop, "run") as backend:
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaises(SystemExit) as stopped:
                 self.invoke(publish=True)
+        self.assertEqual(stopped.exception.code, 1)
+        backend.assert_not_called()
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def test_prepare_preserves_positive_and_signal_exit_status(self):
+        for returncode, status, diagnostic in (
+            (2, 2, ""),
+            (-signal.SIGTERM, 128 + signal.SIGTERM,
+             f"Publisher stopped: release preparation was terminated by signal {signal.SIGTERM}\n"),
+        ):
+            with self.subTest(returncode=returncode):
+                diagnostics = io.StringIO()
+                error = subprocess.CalledProcessError(returncode, ["publisher.py", "prepare"])
+                with patch.object(release.subprocess, "run", side_effect=error), \
+                     patch.object(release, "upload") as backend, redirect_stderr(diagnostics):
+                    with self.assertRaises(SystemExit) as stopped:
+                        self.invoke(publish=True)
+                self.assertEqual(stopped.exception.code, status)
+                self.assertEqual(diagnostics.getvalue(), diagnostic)
+                backend.assert_not_called()
+                self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def test_unexpected_prepare_launch_error_propagates_after_cleanup(self):
+        error = OSError("launcher sentinel")
+        with patch.object(release.subprocess, "run", side_effect=error), patch.object(release, "upload") as backend:
+            with self.assertRaises(OSError) as stopped:
+                self.invoke(publish=True)
+        self.assertIs(stopped.exception, error)
         backend.assert_not_called()
         self.assertEqual(list(self.uploads.iterdir()), [])
 
