@@ -68,6 +68,12 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
                 member.external_attr = 0o100644 << 16
                 package.writestr(member, data)
                 manifest[name] = hashlib.sha256(data).hexdigest()
+        archive_size = archive.stat().st_size
+        if archive_size > MAX_BYTES:
+            raise ValueError(
+                f"Generated ZIP is {archive_size} bytes, above WORKSHOP_MAX_BYTES={MAX_BYTES}. "
+                "Reduce the package size or use a larger limit for both packaging and release validation."
+            )
         (stage / "manifest.json").write_text(json.dumps({"id": mod_id, "version": version,
             "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "files": manifest}, indent=2) + "\n")
         (stage / "release-notes.txt").write_bytes(notes_bytes)

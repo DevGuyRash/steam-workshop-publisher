@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -16,10 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PackageMetadata(unittest.TestCase):
-    def run_package(self, content, output):
+    def run_package(self, content, output, *, env=None):
         return subprocess.run(
             [sys.executable, str(ROOT / "package.py"), str(content), "ExampleMod", "0.1.1",
-             "--out", str(output)], capture_output=True, text=True, timeout=10)
+             "--out", str(output)], capture_output=True, text=True, timeout=10, env=env)
 
     def test_rejects_vcs_metadata_at_every_depth_before_creating_output(self):
         for metadata in (".git", ".hg", ".svn"):
@@ -82,6 +83,66 @@ class PackageMetadata(unittest.TestCase):
         fixture.prepare()
         for name, data in payloads.items():
             self.assertEqual((fixture.stage / "Contents" / name).read_bytes(), data)
+
+    def test_package_and_prepare_agree_on_zip_and_raw_size_boundaries(self):
+        fixture = test_publisher.PublisherCLI()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        content = fixture.root / "content"
+        content.mkdir()
+        asset = content / "texture.bin"
+        raw_limit = 8192
+        incompressible = random.Random(7942).randbytes(raw_limit)
+        asset.write_bytes(incompressible)
+        existing = fixture.root / "existing-release"
+        fixture.env["WORKSHOP_MAX_BYTES"] = str(raw_limit * 2)
+        result = self.run_package(content, existing, env=fixture.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        existing_files = {path.name: path.read_bytes() for path in existing.iterdir()}
+        archive_name = "ExampleMod-0.1.1.zip"
+        archive_size = len(existing_files[archive_name])
+        self.assertGreater(archive_size, raw_limit, "the ZIP overhead must cross the configured cap")
+
+        fixture.env["WORKSHOP_MAX_BYTES"] = str(raw_limit)
+        rejected = fixture.root / "rejected"
+        result = self.run_package(content, rejected, env=fixture.env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"Generated ZIP is {archive_size} bytes, above WORKSHOP_MAX_BYTES={raw_limit}", result.stderr)
+        self.assertIn("both packaging and release validation", result.stderr)
+        self.assertFalse(rejected.exists())
+        self.assertEqual(list(fixture.root.glob(".package-*")), [])
+        result = self.run_package(content, existing, env=fixture.env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Output already exists", result.stderr)
+        self.assertEqual({path.name: path.read_bytes() for path in existing.iterdir()}, existing_files)
+
+        for path in existing.iterdir():
+            shutil.copyfile(path, fixture.assets / path.name)
+        self.assertIn("Release assets exceed the supported size", fixture.prepare(success=False))
+        self.assertFalse(fixture.stage.exists())
+
+        for label, payload, limit in (("archive-exact", incompressible, archive_size),
+                                       ("raw-exact", b"c" * raw_limit, raw_limit)):
+            with self.subTest(label=label):
+                asset.write_bytes(payload)
+                fixture.env["WORKSHOP_MAX_BYTES"] = str(limit)
+                output = fixture.root / f"release-{label}"
+                result = self.run_package(content, output, env=fixture.env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                if label == "archive-exact":
+                    self.assertEqual((output / archive_name).read_bytes(), existing_files[archive_name])
+                for item in output.iterdir():
+                    shutil.copyfile(item, fixture.assets / item.name)
+                fixture.stage = fixture.root / f"stage-{label}"
+                fixture.prepare()
+                self.assertEqual((fixture.stage / "Contents" / asset.name).read_bytes(), payload)
+
+        asset.write_bytes(b"c" * (raw_limit + 1))
+        fixture.env["WORKSHOP_MAX_BYTES"] = str(raw_limit)
+        result = self.run_package(content, rejected, env=fixture.env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Content is empty or exceeds the package size limit", result.stderr)
+        self.assertFalse(rejected.exists())
 
 
 if __name__ == "__main__":
