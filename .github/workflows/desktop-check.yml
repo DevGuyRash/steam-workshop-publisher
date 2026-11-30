@@ -1,10 +1,10 @@
 name: Check portable desktop publisher
 on:
   pull_request:
-    paths: ['*.py', 'tests/test_desktop_portable.py', 'tests/fixtures/**', '.github/workflows/desktop-check.yml']
+    paths: ['*.py', 'tests/test_desktop_portable.py', 'tests/test_init_config.py', 'tests/fixtures/**', '.github/workflows/desktop-check.yml']
   push:
     branches: [main]
-    paths: ['*.py', 'tests/test_desktop_portable.py', 'tests/fixtures/**', '.github/workflows/desktop-check.yml']
+    paths: ['*.py', 'tests/test_desktop_portable.py', 'tests/test_init_config.py', 'tests/fixtures/**', '.github/workflows/desktop-check.yml']
 permissions:
   contents: read
 jobs:
@@ -24,6 +24,8 @@ jobs:
           python-version: '3.12'
       - name: Exercise portable commands and the compiled native API fixture
         run: python -m unittest discover -s tests -p test_desktop_portable.py -v
+      - name: Exercise portable configuration initialization
+        run: python -m unittest discover -s tests -p test_init_config.py -v
       - name: Install and verify the pinned native runtime
         run: python desktop.py install-runtime
       - name: Load the runtime without signing in or uploading

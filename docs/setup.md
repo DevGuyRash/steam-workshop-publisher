@@ -24,6 +24,8 @@ Desktop cancellation and timeouts terminate and reap only the publisher's native
 2. From the publisher checkout, run `just init /path/to/mod-repository ExampleMod <item-id>`. Append another game's application ID when needed; the default is Zomboid's `108600`.
 3. Review and commit `workshop-publisher.json` to the mod repository's default branch. Keep this file in the mod repository, outside packaged content.
 
+Initialization writes the complete file before installing it, and never replaces an existing configuration. If a first write fails, fix the reported filesystem problem and rerun the same command. If an existing file is invalid or belongs to another item, review it before retrying. On Linux and macOS, initialize in a checkout on a filesystem that supports hard links.
+
 The configuration has this shape.
 
 ```json
