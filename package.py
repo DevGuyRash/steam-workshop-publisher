@@ -23,7 +23,17 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
         raise ValueError("Use a mod ID containing letters, digits, underscores, or hyphens")
     if not content.is_dir():
         raise ValueError("Content must be an existing regular directory")
-    regular_stat(content)
+    source_root = regular_stat(content)
+    # An output inside the source becomes input to future releases. Compare
+    # directory identities so symlinked parents and case aliases also count.
+    destination = Path(os.path.realpath(output))
+    for ancestor in (destination, *destination.parents):
+        try:
+            same_directory = os.path.samestat(source_root, ancestor.stat())
+        except FileNotFoundError:
+            continue
+        if same_directory:
+            raise ValueError("Package output must be outside the content directory; choose a sibling with --out.")
     files = {}
     for path, value in content_tree(content):
         relative = path.relative_to(content)
@@ -96,7 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("content", type=Path)
     parser.add_argument("id")
     parser.add_argument("version")
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--out", type=Path, help="New release directory outside the selected content")
     parser.add_argument("--notes-file", type=Path)
     args = parser.parse_args()
     try:

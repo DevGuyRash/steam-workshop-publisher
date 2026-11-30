@@ -36,10 +36,51 @@ class PortableCommands(unittest.TestCase):
         self.content.mkdir()
         (self.content / "example.txt").write_text("portable content", encoding="utf-8")
 
-    def cli(self, *args):
-        return subprocess.run([sys.executable, *map(str, args)], cwd=ROOT,
+    def cli(self, *args, cwd=ROOT):
+        return subprocess.run([sys.executable, *map(str, args)], cwd=cwd,
                               env={**os.environ, "HOME": str(self.root), "USERPROFILE": str(self.root)},
                               capture_output=True, text=True, timeout=15)
+
+    def assert_output_rejected(self, *arguments):
+        result = self.cli(ROOT / "package.py", ".", "ExampleMod", "1.2.3", *arguments, cwd=self.content)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("outside the content directory", result.stderr)
+        self.assertIn("--out", result.stderr)
+        self.assertEqual(list(self.content.iterdir()), [self.content / "example.txt"])
+
+    def test_package_rejects_default_nested_and_equal_outputs_without_writing(self):
+        for arguments in ((), ("--out", "."), ("--out", "new/output/release")):
+            with self.subTest(arguments=arguments):
+                self.assert_output_rejected(*arguments)
+
+    def test_package_rejects_output_through_an_external_alias_to_content(self):
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(self.content, target_is_directory=True)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"directory symlinks not available: {error}")
+        self.assert_output_rejected("--out", alias / "new" / "release")
+
+    def test_package_rejects_case_alias_on_case_insensitive_volumes(self):
+        alias = self.content.with_name(self.content.name.upper())
+        if not alias.exists() or not alias.samefile(self.content):
+            self.skipTest("temporary directory is case-sensitive")
+        self.assert_output_rejected("--out", alias / "new" / "release")
+
+    def test_package_successive_releases_outside_content_only_include_mod_files(self):
+        asset = self.content / "build" / "manifest.json"
+        asset.parent.mkdir()
+        asset.write_bytes(b"game resource")
+        expected = {"Contents/example.txt", "Contents/build/manifest.json"}
+        for version, options, cwd in (("1.2.3", (), self.root),
+                                      ("1.2.4", ("--out", "../.local/packages/ExampleMod-1.2.4"), self.content)):
+            result = self.cli(ROOT / "package.py", self.content, "ExampleMod", version, *options, cwd=cwd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = self.root / ".local" / "packages" / ("ExampleMod-" + version)
+            with zipfile.ZipFile(output / f"ExampleMod-{version}.zip") as archive:
+                self.assertEqual(set(archive.namelist()), expected)
+                self.assertEqual(archive.read("Contents/build/manifest.json"), b"game resource")
+            self.assertEqual(set(json.loads((output / "manifest.json").read_text())["files"]), expected)
 
     def release_boundary(self, member="Contents/example.txt"):
         assets = self.root / "assets"

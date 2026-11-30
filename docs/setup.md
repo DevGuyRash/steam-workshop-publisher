@@ -45,6 +45,8 @@ The workflow input selects the source repository. Configuration cannot redirect 
 4. Attach all three generated files from `.local/packages/ExampleMod-1.2.3` to published release `v1.2.3` in the source repository. The files are `ExampleMod-1.2.3.zip`, `manifest.json`, and `release-notes.txt`.
 5. Run `just validate owner/example-mod v1.2.3` to download and check that release with your existing local `gh` login.
 
+The output directory must be outside the selected content tree so later releases cannot include previous archives and manifests. If you run `package.py` from inside the content directory, use a new sibling destination, for example `python3 /path/to/package.py . ExampleMod 1.2.3 --out ../releases/ExampleMod-1.2.3`. Otherwise the default output would be inside the content and the command stops before writing anything. If an older version already wrote releases inside your content, move those generated release directories outside it before repackaging.
+
 The ZIP contains `Contents/<relative content path>`. The manifest contains the mod ID, stable version, archive SHA256, and each member's SHA256. Source repositories with an existing verified build can produce the same format directly.
 
 ```json
