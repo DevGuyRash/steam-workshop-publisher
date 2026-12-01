@@ -97,9 +97,11 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
                 f"Generated ZIP is {archive_size} bytes, above WORKSHOP_MAX_BYTES={MAX_BYTES}. "
                 "Reduce the package size or use a larger limit for both packaging and release validation."
             )
+        with archive.open("rb") as stream:
+            archive_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps({"id": mod_id, "version": version,
-            "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "files": manifest}, indent=2) + "\n")
+            "archiveSha256": archive_hash, "files": manifest}, indent=2) + "\n")
         manifest_size = manifest_path.stat().st_size
         if manifest_size > MAX_MANIFEST_BYTES:
             raise ValueError(

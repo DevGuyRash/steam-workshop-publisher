@@ -1,4 +1,7 @@
 """Failure injection for local packaging; no publication or network access."""
+import hashlib
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -37,6 +40,49 @@ class PackageRecovery(unittest.TestCase):
                 for p in self.output.iterdir():
                     p.unlink()
                 self.output.rmdir()
+
+    def test_archive_digest_uses_bounded_reads_and_matches_output_bytes(self):
+        original = Path.open
+        reads = []
+
+        class BoundedArchive(io.BufferedReader):
+            def check(self, size):
+                if not 0 <= size <= 1024 * 1024:
+                    raise AssertionError("unbounded read of the staged ZIP")
+                reads.append(size)
+
+            def read(self, size=-1):
+                self.check(size)
+                return super().read(size)
+
+            def readinto(self, buffer):
+                self.check(len(buffer))
+                return super().readinto(buffer)
+
+        def open_file(path, mode="r", *args, **kwargs):
+            if mode == "rb" and path.suffix == ".zip" and path.parent.name.startswith(".package-"):
+                return BoundedArchive(original(path, mode, buffering=0))
+            return original(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", open_file):
+            self.build()
+        self.assertTrue(reads)
+        archive = self.output / "Example-1.2.3.zip"
+        manifest = json.loads((self.output / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["archiveSha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+
+    def test_staged_archive_open_failure_leaves_no_output_and_allows_retry(self):
+        original = Path.open
+
+        def open_file(path, mode="r", *args, **kwargs):
+            if mode == "rb" and path.suffix == ".zip" and path.parent.name.startswith(".package-"):
+                raise OSError("injected staged ZIP read failure")
+            return original(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", open_file):
+            with self.assertRaisesRegex(OSError, "injected staged ZIP read failure"):
+                self.build()
+        self.assert_retry()
 
     def test_metadata_failures_are_retryable(self):
         for filename, method in (('manifest.json', 'write_text'), ('release-notes.txt', 'write_bytes')):
