@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import shutil
@@ -237,6 +238,62 @@ class PackageMetadata(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Content is empty or exceeds the package size limit", result.stderr)
         self.assertFalse(rejected.exists())
+
+    def test_package_checks_the_actual_manifest_byte_limit_before_reserving_output(self):
+        fixture = test_publisher.PublisherCLI()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.env["WORKSHOP_MAX_BYTES"] = str(16 * 1024 * 1024)
+        content = fixture.root / "content"
+        folder = Path("mods/ExampleMod/42/media/textures/furniture")
+        stems = [f"painted_panel_slot_{i:05d}_weathered_trimming_normal" for i in range(8_000)]
+        limit = 2 * 1024 * 1024
+        digest = "0" * 64
+        ids = {"id": "ExampleMod", "version": "0.1.1", "archiveSha256": digest}
+        minimum = {**ids, "files": dict.fromkeys(
+            [f"Contents/{folder.as_posix()}/panels/{stem}.png" for stem in stems], digest)}
+        size = len((json.dumps(minimum, indent=2) + "\n").replace("\n", os.linesep))
+        common, extra = divmod(limit - size, len(stems))
+        parent = content / folder / ("panels" + "x" * common)
+        parent.mkdir(parents=True)
+        for i, stem in enumerate(stems):
+            suffix = "x" if i < extra else ""
+            (parent / f"{stem}{suffix}.png").write_bytes(b"texture fixture")
+
+        exact = fixture.root / "exact"
+        result = self.run_package(content, exact, env=fixture.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((exact / "manifest.json").stat().st_size, limit)
+        exact_assets = {asset.name: asset.read_bytes() for asset in exact.iterdir()}
+        self.assertLess(len(exact_assets["ExampleMod-0.1.1.zip"]), int(fixture.env["WORKSHOP_MAX_BYTES"]))
+        for name, data in exact_assets.items():
+            (fixture.assets / name).write_bytes(data)
+        fixture.prepare()
+        self.assertEqual((fixture.stage / "manifest.json").read_bytes(), exact_assets["manifest.json"])
+
+        path = parent / (stems[-1] + ".png")
+        longer = path.with_name(path.stem + "x.png")
+        path.rename(longer)
+        rejected = fixture.root / "new-parent" / "rejected"
+        result = self.run_package(content, rejected, env=fixture.env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(result.stdout)
+        self.assertIn(f"Generated manifest.json is {limit + 1} bytes", result.stderr)
+        self.assertIn(f"{limit}-byte release validation limit", result.stderr)
+        self.assertIn("fewer files or shorter relative paths", result.stderr)
+        self.assertFalse(rejected.exists())
+        self.assertEqual(list(rejected.parent.glob(".package-*")), [])
+        self.assertEqual(longer.read_bytes(), b"texture fixture")
+
+        result = self.run_package(content, exact, env=fixture.env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Output already exists", result.stderr)
+        self.assertEqual({asset.name: asset.read_bytes() for asset in exact.iterdir()}, exact_assets)
+
+        (fixture.assets / "manifest.json").write_bytes(exact_assets["manifest.json"] + b" ")
+        fixture.stage = fixture.root / "stage-over-manifest-limit"
+        self.assertIn("Release assets exceed the supported size", fixture.prepare(success=False))
+        self.assertFalse(fixture.stage.exists())
 
 
 if __name__ == "__main__":

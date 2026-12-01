@@ -11,7 +11,7 @@ import stat
 import tempfile
 import zipfile
 
-from publisher import MAX_BYTES, MAX_FILES, positive_id, release_notes, release_version
+from publisher import MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, positive_id, release_notes, release_version
 from content_files import check_names, content_name, content_tree, read_regular, regular_stat
 
 
@@ -97,8 +97,15 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
                 f"Generated ZIP is {archive_size} bytes, above WORKSHOP_MAX_BYTES={MAX_BYTES}. "
                 "Reduce the package size or use a larger limit for both packaging and release validation."
             )
-        (stage / "manifest.json").write_text(json.dumps({"id": mod_id, "version": version,
+        manifest_path = stage / "manifest.json"
+        manifest_path.write_text(json.dumps({"id": mod_id, "version": version,
             "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "files": manifest}, indent=2) + "\n")
+        manifest_size = manifest_path.stat().st_size
+        if manifest_size > MAX_MANIFEST_BYTES:
+            raise ValueError(
+                f"Generated manifest.json is {manifest_size} bytes, above the {MAX_MANIFEST_BYTES}-byte release validation limit. "
+                "Select fewer files or shorter relative paths."
+            )
         (stage / "release-notes.txt").write_bytes(notes_bytes)
         output.mkdir(exist_ok=False)
         owned = output.lstat()
