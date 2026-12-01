@@ -28,6 +28,9 @@ import json, os, pathlib, shutil, sys
 root = pathlib.Path(os.environ["FIXTURES"])
 if sys.argv[1] == "api" and '/contents/workshop-publisher.json' in sys.argv[2]:
     print((root / "configuration.json").read_text())
+elif os.environ.get("EXPECT_CONFIG_ONLY"):
+    (root / "unexpected-release-lookup").touch()
+    sys.exit(1)
 elif sys.argv[1] == "api":
     print((root / "latest.json").read_text())
 else:
@@ -113,6 +116,34 @@ sys.exit({exit_code})
             self.assertNotIn('"' + field + '"', vdf)
         self.assertEqual({p.relative_to(self.stage).as_posix() for p in self.stage.rglob('*') if p.is_file()},
             {MEMBER, "manifest.json", "stage.json", "release-notes.txt", "upload.vdf"})
+
+    def test_conflicting_config_target_is_rejected_before_release_lookup(self):
+        config = self.root / "configuration.json"
+        original = config.read_text(encoding="utf-8")
+        for field, expected, other in (("item_id", "1234567890", "9876543210"),
+                                       ("app_id", "108600", "440")):
+            with self.subTest(field=field):
+                setting = f'"{field}": "{expected}"'
+                self.assertIn(setting, original)
+                conflicting = original.replace(setting, f'"{field}": "{other}", ' + setting)
+                config.write_text(conflicting, encoding="utf-8")
+                self.env["EXPECT_CONFIG_ONLY"] = "1"
+                output = self.prepare(success=False)
+                self.assertIn(f"Conflicting values for {field} in workshop-publisher.json", output)
+                self.assertNotIn(other, output)
+                self.assertFalse((self.root / "unexpected-release-lookup").exists())
+                self.assertFalse(self.stage.exists())
+
+    def test_identical_repeats_do_not_change_the_prepared_target(self):
+        config = self.root / "configuration.json"
+        original = config.read_text(encoding="utf-8")
+        setting = '"item_id": "1234567890", '
+        self.assertIn(setting, original)
+        config.write_text(original.replace(setting, setting * 2), encoding="utf-8")
+        self.prepare()
+        vdf = (self.stage / "upload.vdf").read_text()
+        self.assertIn('"appid" "108600"', vdf)
+        self.assertIn('"publishedfileid" "1234567890"', vdf)
 
     def test_latest_stable_release_is_required_before_download_and_upload(self):
         self.latest("v0.1.2")
