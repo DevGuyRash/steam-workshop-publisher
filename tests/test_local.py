@@ -70,6 +70,27 @@ class LocalRelease(unittest.TestCase):
                 self.assertEqual(list(temporary.iterdir()), [])
                 self.assertFalse(self.uploads.exists())
 
+    def test_non_object_release_manifest_reports_the_file_and_cleans_dry_run(self):
+        temporary = self.root / "validation-tmp"
+        temporary.mkdir()
+        env = {**os.environ, "TMPDIR": str(temporary), "TEMP": str(temporary), "TMP": str(temporary)}
+        manifest = self.fixture.assets / "manifest.json"
+        for raw in (b"[]", b"null", b'"metadata"', b"7", b"true"):
+            with self.subTest(raw=raw):
+                manifest.write_bytes(raw)
+                result = subprocess.run(
+                    [sys.executable, release.__file__, "exampleowner/examplemod", "v0.1.1"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertFalse(result.stdout)
+                self.assertIn("manifest.json must contain a JSON object", result.stderr)
+                self.assertIn("id, version, archiveSha256, and files", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(list(temporary.iterdir()), [])
+                self.assertFalse(self.uploads.exists())
+                self.assertEqual(manifest.read_bytes(), raw)
+
     def test_dry_run_and_confirmed_success_remove_their_release_stages(self):
         created = []
         native_directory = tempfile.mkdtemp
