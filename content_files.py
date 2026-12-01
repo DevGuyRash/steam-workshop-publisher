@@ -1,5 +1,6 @@
 """Portable content names and reads without following links or Windows junctions."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -55,7 +56,8 @@ def content_tree(root: Path):
             yield from content_tree(path)
 
 
-def read_regular(path: Path, limit: int) -> bytes:
+@contextmanager
+def open_regular(path: Path):
     before = regular_stat(path)
     if not stat.S_ISREG(before.st_mode):
         raise ValueError("Expected a regular content file")
@@ -66,4 +68,9 @@ def read_regular(path: Path, limit: int) -> bytes:
         if (not stat.S_ISREG(opened.st_mode) or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
                 or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)):
             raise ValueError("Content changed while opening the file")
+        yield stream
+
+
+def read_regular(path: Path, limit: int) -> bytes:
+    with open_regular(path) as stream:
         return stream.read(limit + 1)

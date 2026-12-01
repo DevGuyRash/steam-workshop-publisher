@@ -31,9 +31,11 @@ class PackageRecovery(unittest.TestCase):
                          {'Example-1.2.3.zip', 'manifest.json', 'release-notes.txt'})
 
     def test_read_and_archive_failures_are_retryable(self):
-        for target in ('package.read_regular', 'package.zipfile.ZipFile.writestr'):
-            with self.subTest(target=target):
-                with patch(target, side_effect=OSError('injected')):
+        cases = ((True, 'package.open_regular'), (True, 'package.zipfile.ZipFile.open'),
+                 (False, 'package.read_regular'), (False, 'package.zipfile.ZipFile.writestr'))
+        for streamed, target in cases:
+            with self.subTest(streamed=streamed, target=target):
+                with patch('package.can_stream_member', return_value=streamed), patch(target, side_effect=OSError('injected')):
                     with self.assertRaisesRegex(OSError, 'injected'):
                         self.build()
                 self.assert_retry()

@@ -11,8 +11,9 @@ import stat
 import tempfile
 import zipfile
 
-from publisher import MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, file_sha256, positive_id, release_notes, release_version
-from content_files import check_names, content_name, content_tree, read_regular, regular_stat
+from publisher import (MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, MEMBER_CHUNK_BYTES, file_sha256,
+                       positive_id, release_notes, release_version)
+from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
 
 
 def has_workshop_item(metadata: Path) -> bool:
@@ -29,6 +30,26 @@ def has_workshop_item(metadata: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def can_stream_member(limit: int) -> bool:
+    zip64_limit = getattr(zipfile, "ZIP64_LIMIT", None)
+    # The final size is not known until EOF. Leave headroom for compression
+    # overhead and for writestr's larger-size ZIP64 heuristic.
+    return type(zip64_limit) is int and zip64_limit >= 64 and 0 <= limit <= (zip64_limit + 1) // 2
+
+
+def write_streamed_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, path: Path, limit: int) -> tuple[int, str]:
+    size = 0
+    member_hash = hashlib.sha256()
+    with open_regular(path) as source, archive.open(member, "w") as target:
+        while chunk := source.read(min(MEMBER_CHUNK_BYTES, limit - size + 1)):
+            size += len(chunk)
+            if size > limit:
+                raise ValueError("Content grew beyond the package size limit")
+            target.write(chunk)
+            member_hash.update(chunk)
+    return size, member_hash.hexdigest()
 
 
 def build(content: Path, mod_id: str, version: str, output: Path, notes: str) -> None:
@@ -82,15 +103,22 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
         total = 0
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
             for name, path in files.items():
-                data = read_regular(path, MAX_BYTES - total)
-                total += len(data)
-                if total > MAX_BYTES:
-                    raise ValueError("Content grew beyond the package size limit")
+                limit = MAX_BYTES - total
                 member = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
                 member.compress_type = zipfile.ZIP_DEFLATED
                 member.external_attr = 0o100644 << 16
-                package.writestr(member, data)
-                manifest[name] = hashlib.sha256(data).hexdigest()
+                if can_stream_member(limit):
+                    size, member_digest = write_streamed_member(package, member, path, limit)
+                else:
+                    data = read_regular(path, limit)
+                    size = len(data)
+                    if size > limit:
+                        raise ValueError("Content grew beyond the package size limit")
+                    package.writestr(member, data)
+                    member_digest = hashlib.sha256(data).hexdigest()
+                    del data
+                total += size
+                manifest[name] = member_digest
         archive_size = archive.stat().st_size
         if archive_size > MAX_BYTES:
             raise ValueError(

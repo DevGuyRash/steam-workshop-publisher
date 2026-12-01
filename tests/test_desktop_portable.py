@@ -1,5 +1,6 @@
 """Portable CLI, backend, filesystem and native ABI checks. Never upload to real Steam."""
 
+from contextlib import contextmanager
 import contextlib
 import ctypes as C
 import io
@@ -7,10 +8,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -18,6 +22,7 @@ import zipfile
 import content_files
 import desktop
 import folder
+import package
 import publisher
 import steam_runtime
 
@@ -460,6 +465,137 @@ class ProcessAndRuntime(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                     steam_runtime.install(root)
                 download.assert_not_called()
+
+
+class PackageMemberStreaming(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.content = self.root / "content"
+        self.content.mkdir()
+        self.asset = self.content / "sample.bin"
+        self.asset.write_bytes(b"fixture data")
+
+    def build(self, label):
+        out = self.root / label
+        package.build(self.content, "Example", "1.2.3", out, "fixture café")
+        return out
+
+    def artifacts(self, folder):
+        return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+    def test_stock_initial_allowance_streams_from_one_verified_open(self):
+        original = os.fdopen
+        opened = []
+        requests = []
+
+        class GuardedRead:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.stream.__exit__(*args)
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def read(self, size=-1):
+                if not 0 < size <= 256 * 1024:
+                    raise AssertionError("whole-file source read at the stock package cap")
+                requests.append(size)
+                return self.stream.read(size)
+
+        def open_fd(fd, *args, **kwargs):
+            opened.append(fd)
+            return GuardedRead(original(fd, *args, **kwargs))
+
+        with patch.object(package, "MAX_BYTES", 1 << 30), patch.object(os, "fdopen", open_fd):
+            out = self.build("bounded")
+        self.assertEqual(len(opened), 1)
+        self.assertGreaterEqual(len(requests), 2)
+        with zipfile.ZipFile(out / "Example-1.2.3.zip") as archive:
+            self.assertEqual(archive.read("Contents/sample.bin"), self.asset.read_bytes())
+
+    def test_split_writes_match_the_legacy_zip_manifest_and_notes(self):
+        fixtures = {"empty.txt": b"", "compressible.bin": b"fit" * 170_000,
+                    "nested/café.bin": random.Random(991).randbytes(640_001)}
+        for name, data in fixtures.items():
+            path = self.content / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(data)
+
+        with patch.object(package, "MAX_BYTES", 2 * 1024 * 1024):
+            bounded = self.build("streamed")
+            with patch.object(package, "can_stream_member", return_value=False):
+                legacy = self.build("buffered")
+        self.assertEqual(self.artifacts(bounded), self.artifacts(legacy))
+        manifest = json.loads((bounded / "manifest.json").read_text(encoding="utf-8"))
+        with zipfile.ZipFile(bounded / "Example-1.2.3.zip") as archive:
+            for name, data in fixtures.items():
+                path = "Contents/" + name
+                self.assertEqual(archive.read(path), data)
+                self.assertEqual(archive.getinfo(path).date_time, (2026, 1, 1, 0, 0, 0))
+                self.assertEqual(manifest["files"][path], hashlib.sha256(data).hexdigest())
+
+    def test_lowered_zip64_threshold_keeps_legacy_actual_length_and_headers(self):
+        threshold = 4096
+        local_sizes = ((3900, 20), (3901, 45))
+        for size, version in local_sizes:
+            with self.subTest(size=size):
+                self.asset.write_bytes(b"r" * size)
+                with patch.object(zipfile, "ZIP64_LIMIT", threshold), patch.object(package, "MAX_BYTES", 8192):
+                    with patch.object(package, "write_streamed_member",
+                                      side_effect=AssertionError("ZIP64-uncertain member was streamed")):
+                        actual = self.build(f"near-{size}")
+                    with patch.object(package, "can_stream_member", return_value=False):
+                        expected = self.build(f"legacy-{size}")
+                self.assertEqual(self.artifacts(actual), self.artifacts(expected))
+                with zipfile.ZipFile(actual / "Example-1.2.3.zip") as archive:
+                    info = archive.getinfo("Contents/sample.bin")
+                    self.assertEqual(info.extract_version, version)
+                    self.assertEqual(info.file_size, size)
+                    self.assertEqual(archive.read(info), b"r" * size)
+
+    def test_late_growth_obeys_remaining_cap_before_reserving_output(self):
+        source_open = package.open_regular
+        remaining = 2048
+
+        @contextmanager
+        def changed_at_open(path):
+            path.write_bytes(b"r" * (remaining + 1))
+            with source_open(path) as stream:
+                yield stream
+
+        with patch.object(package, "MAX_BYTES", remaining), patch.object(package, "open_regular", changed_at_open):
+            with self.assertRaisesRegex(ValueError, "Content grew beyond the package size limit"):
+                self.build("overflow")
+        self.assertFalse((self.root / "overflow").exists())
+        self.assertEqual(list(self.root.glob(".package-*")), [])
+        self.asset.write_bytes(b"r" * remaining)
+        with patch.object(package, "MAX_BYTES", remaining):
+            self.build("retry-exact")
+
+    def test_identity_mismatch_is_refused_before_destination(self):
+        source_identity = self.asset.stat()
+        original = content_files.os.fstat
+
+        def changed_identity(fd):
+            s = original(fd)
+            if stat.S_ISREG(s.st_mode) and os.path.samestat(s, source_identity):
+                return SimpleNamespace(st_mode=s.st_mode, st_ino=s.st_ino + 1, st_dev=s.st_dev)
+            return s
+
+        with patch.object(content_files.os, "fstat", changed_identity):
+            with self.assertRaisesRegex(ValueError, "Content changed while opening the file"):
+                self.build("identity")
+        self.assertFalse((self.root / "identity").exists())
+        self.assertEqual(list(self.root.glob(".package-*")), [])
+        self.build("identity")
 
 
 if __name__ == "__main__":
