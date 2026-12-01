@@ -65,7 +65,7 @@ python3 local.py owner/example-mod v1.2.3
 python3 local.py owner/example-mod v1.2.3 --publish --backend desktop
 ```
 
-Replace the source repository and tag. This route uses your existing GitHub CLI login. Local folder publishing does not need this setup.
+Replace the source repository and tag. Validation reports the configured Steam app and item IDs without checking them with Steam. This route uses your existing GitHub CLI login. Local folder publishing does not need this setup.
 
 The local release command also retains and reports its checked stage after an uncertain upload attempt. Keep that snapshot unchanged until Steam's upload status is settled. See [upload behavior and failures](desktop.md#upload-behavior-and-failures) for cleanup details.
 
