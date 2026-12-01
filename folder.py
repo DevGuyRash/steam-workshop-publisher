@@ -99,8 +99,6 @@ def publish_folder(path: Path, app_id: str | None, item_id: str | None, steamcmd
         upload.write_text(workshop_vdf(app_id, item_id, content, notes), encoding="utf-8")
         print(f"Validated {count} files for Steam app {app_id}, existing Workshop item {item_id}")
         print(f"Content SHA256: {fingerprint}")
-        if description is not None:
-            print(f"Description: replaced ({len(description.encode('utf-8'))} bytes)")
         if publish:
             print(f"Upload snapshot: {stage}", flush=True)
             retained = True
@@ -108,7 +106,11 @@ def publish_folder(path: Path, app_id: str | None, item_id: str | None, steamcmd
                             steamcmd_dir=steamcmd_dir, username=username, runtime_dir=runtime_dir, offline=offline,
                             timeout=timeout, description=description)
             retained = False
+            if description is not None:
+                print(f"Description: replaced ({len(description.encode('utf-8'))} bytes)")
             print(f"Published content to existing Workshop item {item_id}")
+        elif description is not None:
+            print(f"Description: replacement validated ({len(description.encode('utf-8'))} bytes; not uploaded)")
     finally:
         if retained:
             print(f"Upload snapshot retained at {stage}. Steam may still be reading these files. "
