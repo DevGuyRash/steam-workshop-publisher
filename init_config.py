@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from publisher import Mod, decode_workshop_configuration, validate_mod
+from publisher import DEFAULT_APP_ID, Mod, decode_workshop_configuration, validate_mod
 
 
 def initialize(directory: Path, mod_id: str, item_id: str, app_id: str) -> None:
@@ -51,6 +51,8 @@ def check_existing(path: Path, configuration: dict[str, str]) -> bool:
         return False
     except (json.JSONDecodeError, UnicodeError):
         raise ValueError(f"Invalid JSON in {path}. Review the existing publishing settings before retrying.") from None
+    if isinstance(existing, dict):
+        existing.setdefault("app_id", DEFAULT_APP_ID)
     if existing != configuration:
         raise ValueError("Publishing settings already exist; review them instead of overwriting another item")
     print("Workshop publishing settings already match")
@@ -62,7 +64,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("mod_id")
     parser.add_argument("item_id")
-    parser.add_argument("app_id", nargs="?", default="108600")
+    parser.add_argument("app_id", nargs="?", default=DEFAULT_APP_ID)
     args = parser.parse_args()
     try:
         initialize(args.directory.expanduser(), args.mod_id, args.item_id, args.app_id)
