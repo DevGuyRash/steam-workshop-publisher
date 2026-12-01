@@ -70,6 +70,8 @@ The packager accepts regular files and rejects symlinks, special files, Git, Mer
 
 Content also rejects Windows junctions/reparse points and names that cannot be represented portably, including drive or alternate-stream syntax, reserved Windows names, trailing dots/spaces, and case collisions. The same restrictions apply when extracting release assets on any platform.
 
+Release validation reads and hashes each ZIP member in chunks while writing to a private temporary stage. It makes the prepared output available only after all checks pass. Failed validation discards the temporary stage. Chunking avoids holding a whole extracted member in the publisher's copy loop; it does not cap the process's memory, and the ZIP decoder may still buffer data.
+
 ## Enable the cloud publisher
 
 SteamCMD signs in separately as the publishing account and can replace its existing Steam client or game session. Cached credentials remove the password prompt; they do not isolate the account session. Plan manual cloud uploads for times when this is acceptable. [Valve's session-response documentation](https://partner.steamgames.com/doc/api/steam_api#EAuthSessionResponse) describes these disconnections. Use this publisher locally with `--backend desktop` when you need to reuse the current Steam session.
