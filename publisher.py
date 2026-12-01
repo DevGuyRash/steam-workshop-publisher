@@ -261,7 +261,8 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
             "archive_sha256": archive_hash, "notes_sha256": notes_hash}) + "\n", encoding="utf-8")
         (stage / "upload.vdf").write_text(vdf(mod, out, notes), encoding="utf-8")
         stage.rename(out)
-    print(f"Prepared {mod.source} {tag} for existing Workshop item {mod.item_id}")
+    print(f"Prepared {mod.source} {tag} for existing Workshop item {mod.item_id} "
+          f"(configured Steam app {mod.app_id})")
 
 
 def checked_stage(stage: Path) -> tuple[Mod, str]:

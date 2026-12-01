@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import signal
@@ -34,6 +35,40 @@ class LocalRelease(unittest.TestCase):
             arguments += ["--publish", "--backend", "desktop"]
         with patch.object(sys, "argv", arguments):
             release.main()
+
+    def test_local_release_validation_reports_the_configured_target(self):
+        temporary = self.root / "validation-tmp"
+        temporary.mkdir()
+        env = {**os.environ, "TMPDIR": str(temporary), "TEMP": str(temporary), "TMP": str(temporary),
+               "WORKSHOP_BACKEND": "steamcmd"}
+        for app_id, expected in ((None, "108600"), ("440", "440"), ("0", None)):
+            with self.subTest(app_id=app_id):
+                self.fixture.configuration()
+                config_path = self.root / "configuration.json"
+                config = json.loads(config_path.read_text(encoding="utf-8"))
+                if app_id is None:
+                    del config["app_id"]
+                else:
+                    config["app_id"] = app_id
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+
+                result = subprocess.run(
+                    [sys.executable, release.__file__, "exampleowner/examplemod", "v0.1.1"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                if expected is None:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("Steam application requires a positive decimal ID", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(result.stdout.splitlines(), [
+                        "Prepared exampleowner/examplemod v0.1.1 for existing Workshop item 1234567890 "
+                        f"(configured Steam app {expected})",
+                    ])
+                self.assertEqual(list(temporary.iterdir()), [])
+                self.assertFalse(self.uploads.exists())
 
     def test_dry_run_and_confirmed_success_remove_their_release_stages(self):
         created = []
