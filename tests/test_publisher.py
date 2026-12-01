@@ -272,6 +272,59 @@ sys.exit({exit_code})
         self.assertIn('"appid" "108600"', vdf)
         self.assertIn('"publishedfileid" "1234567890"', vdf)
 
+    def test_checked_stage_does_not_read_validated_members_all_at_once(self):
+        self.prepare()
+        staged_member = self.stage / MEMBER
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                  for path in self.stage.rglob("*") if path.is_file()}
+        original = Path.read_bytes
+
+        def reject_whole_content(path):
+            if path == staged_member:
+                raise AssertionError("unbounded read of a checked stage member")
+            return original(path)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(Path, "read_bytes", reject_whole_content):
+            mod, tag = checked_stage(self.stage)
+        self.assertEqual((mod.mod_id, mod.item_id, tag), ("ExampleMod", "1234567890", "v0.1.1"))
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns)
+                          for path in self.stage.rglob("*") if path.is_file()}, before)
+
+    def test_checked_stage_read_error_and_digest_mismatch_do_not_change_the_stage(self):
+        self.prepare()
+        member = self.stage / MEMBER
+        notes = self.stage / "release-notes.txt"
+        original = Path.open
+
+        def snapshot():
+            return {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                    for path in self.stage.rglob("*") if path.is_file()}
+
+        def open_file(path, mode="r", *args, **kwargs):
+            if path == member and mode == "rb":
+                raise OSError("injected checked content read failure")
+            return original(path, mode, *args, **kwargs)
+
+        before = snapshot()
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(Path, "open", open_file):
+                with self.assertRaisesRegex(OSError, "injected checked content read failure"):
+                    checked_stage(self.stage)
+            self.assertEqual(snapshot(), before)
+
+            member.write_bytes(b"changed member fixture")
+            notes.write_bytes(b"changed release notes fixture")
+            changed = snapshot()
+            with self.assertRaisesRegex(ValueError, "Staging content changed"):
+                checked_stage(self.stage)
+            self.assertEqual(snapshot(), changed)
+
+            member.write_bytes(before[member][0])
+            with self.assertRaisesRegex(ValueError, "Staging change notes changed"):
+                checked_stage(self.stage)
+            notes.write_bytes(before[notes][0])
+            self.assertEqual(checked_stage(self.stage)[1], "v0.1.1")
+
     def test_checked_stage_rejects_non_object_manifest_before_upload(self):
         self.prepare()
         manifest = self.stage / "manifest.json"

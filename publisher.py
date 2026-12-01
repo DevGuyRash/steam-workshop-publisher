@@ -327,7 +327,7 @@ def checked_stage(stage: Path) -> tuple[Mod, str]:
     if actual != expected:
         raise ValueError("Staging file set changed")
     for name, expected_hash in files.items():
-        if digest((stage / name).read_bytes()) != expected_hash:
+        if file_sha256(stage / name) != expected_hash:
             raise ValueError("Staging content changed")
     notes_bytes = (stage / "release-notes.txt").read_bytes()
     if digest(notes_bytes) != checked_digest(metadata["notes_sha256"]):
