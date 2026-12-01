@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
+
+from publisher import checked_stage
 
 ROOT = Path(__file__).resolve().parents[1]
 MEMBER = "Contents/mods/ExampleMod/42/mod.info"
@@ -144,6 +147,20 @@ sys.exit({exit_code})
         vdf = (self.stage / "upload.vdf").read_text()
         self.assertIn('"appid" "108600"', vdf)
         self.assertIn('"publishedfileid" "1234567890"', vdf)
+
+    def test_checked_stage_rejects_non_object_manifest_before_upload(self):
+        self.prepare()
+        manifest = self.stage / "manifest.json"
+        original = manifest.read_bytes()
+        with patch.dict(os.environ, self.env, clear=True):
+            expected = checked_stage(self.stage)
+            manifest.write_bytes(b"[]")
+            with self.assertRaises(ValueError) as error:
+                checked_stage(self.stage)
+            self.assertIn("manifest.json must contain a JSON object", str(error.exception))
+            self.assertEqual(manifest.read_bytes(), b"[]")
+            manifest.write_bytes(original)
+            self.assertEqual(checked_stage(self.stage), expected)
 
     def test_latest_stable_release_is_required_before_download_and_upload(self):
         self.latest("v0.1.2")

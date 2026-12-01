@@ -155,6 +155,13 @@ def package_path(name: str, mod: Mod) -> PurePosixPath:
     return path
 
 
+def load_manifest(path: Path) -> dict:
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must contain a JSON object with id, version, archiveSha256, and files fields")
+    return manifest
+
+
 def manifest_files(manifest: dict, mod: Mod, version: str) -> dict[str, str]:
     if manifest.get("id") != mod.mod_id or manifest.get("version") != version:
         raise ValueError("Manifest identity does not match the source mod and release tag")
@@ -255,7 +262,7 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
                 or (notes_hash is not None and actual_notes_hash != notes_hash)):
             raise ValueError("Release assets differ from the passing source build")
         archive_hash, notes_hash = actual_archive_hash, actual_notes_hash
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = load_manifest(manifest_path)
         if manifest.get("archiveSha256") != archive_hash:
             raise ValueError("Archive differs from its manifest")
         files = manifest_files(manifest, mod, version)
@@ -296,7 +303,7 @@ def checked_stage(stage: Path) -> tuple[Mod, str]:
     if metadata["configuration"] != asdict(mod):
         raise ValueError("Source Workshop configuration changed after staging")
     version = release_version(metadata["tag"])
-    manifest = json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
+    manifest = load_manifest(stage / "manifest.json")
     files = manifest_files(manifest, mod, version)
     if manifest.get("archiveSha256") != checked_digest(metadata["archive_sha256"]):
         raise ValueError("Staging archive identity changed")
