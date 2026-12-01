@@ -24,6 +24,7 @@ MAX_BYTES = int(os.environ.get("WORKSHOP_MAX_BYTES", "1073741824"))
 if MAX_BYTES < 1:
     raise ValueError("WORKSHOP_MAX_BYTES must be positive")
 MAX_FILES = 10000
+MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 MAX_RELEASE_NOTES_BYTES = 65536
 DEFAULT_APP_ID = "108600"
 TEMP_ENV = ("TMPDIR", "TEMP", "TMP")
@@ -254,7 +255,8 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
         archive = downloads / archive_name
         manifest_path = downloads / "manifest.json"
         notes_path = downloads / "release-notes.txt"
-        if archive.stat().st_size > MAX_BYTES or manifest_path.stat().st_size > 2 * 1024 * 1024 or notes_path.stat().st_size > MAX_RELEASE_NOTES_BYTES:
+        if (archive.stat().st_size > MAX_BYTES or manifest_path.stat().st_size > MAX_MANIFEST_BYTES
+                or notes_path.stat().st_size > MAX_RELEASE_NOTES_BYTES):
             raise ValueError("Release assets exceed the supported size")
         actual_archive_hash = digest(archive.read_bytes())
         actual_notes_hash = digest(notes_path.read_bytes())
