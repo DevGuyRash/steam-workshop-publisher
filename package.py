@@ -11,7 +11,7 @@ import stat
 import tempfile
 import zipfile
 
-from publisher import MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, positive_id, release_notes, release_version
+from publisher import MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, file_sha256, positive_id, release_notes, release_version
 from content_files import check_names, content_name, content_tree, read_regular, regular_stat
 
 
@@ -97,8 +97,7 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
                 f"Generated ZIP is {archive_size} bytes, above WORKSHOP_MAX_BYTES={MAX_BYTES}. "
                 "Reduce the package size or use a larger limit for both packaging and release validation."
             )
-        with archive.open("rb") as stream:
-            archive_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        archive_hash = file_sha256(archive)
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps({"id": mod_id, "version": version,
             "archiveSha256": archive_hash, "files": manifest}, indent=2) + "\n")

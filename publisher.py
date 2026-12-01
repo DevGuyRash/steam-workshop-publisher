@@ -73,6 +73,11 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def release_version(tag: str) -> str:
     if not re.fullmatch("v" + VERSION, tag):
         raise ValueError("Tags must use stable vMAJOR.MINOR.PATCH")
@@ -258,7 +263,7 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
         if (archive.stat().st_size > MAX_BYTES or manifest_path.stat().st_size > MAX_MANIFEST_BYTES
                 or notes_path.stat().st_size > MAX_RELEASE_NOTES_BYTES):
             raise ValueError("Release assets exceed the supported size")
-        actual_archive_hash = digest(archive.read_bytes())
+        actual_archive_hash = file_sha256(archive)
         actual_notes_hash = digest(notes_path.read_bytes())
         if ((archive_hash is not None and actual_archive_hash != archive_hash)
                 or (notes_hash is not None and actual_notes_hash != notes_hash)):
