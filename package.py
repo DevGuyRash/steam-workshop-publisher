@@ -11,8 +11,24 @@ import stat
 import tempfile
 import zipfile
 
-from publisher import MAX_BYTES, MAX_FILES, release_notes, release_version
+from publisher import MAX_BYTES, MAX_FILES, positive_id, release_notes, release_version
 from content_files import check_names, content_name, content_tree, read_regular, regular_stat
+
+
+def has_workshop_item(metadata: Path) -> bool:
+    limit = 65_536
+    data = read_regular(metadata, limit)
+    if len(data) > limit:
+        return False
+    try:
+        ids = [line.partition("=")[2].strip() for line in data.decode("utf-8").splitlines()
+               if line.startswith("id=")]
+        if len(ids) != 1:
+            return False
+        positive_id(ids[0], 64, "Workshop updates")
+    except ValueError:
+        return False
+    return True
 
 
 def build(content: Path, mod_id: str, version: str, output: Path, notes: str) -> None:
@@ -35,10 +51,13 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
         if same_directory:
             raise ValueError("Package output must be outside the content directory; choose a sibling with --out.")
     files = {}
+    has_workshop_contents = False
     for path, value in content_tree(content):
         relative = path.relative_to(content)
         if any(part in {".git", ".hg", ".svn"} or part == ".env" or part.startswith(".env.") for part in relative.parts):
             raise ValueError("Select the content folder, excluding version-control metadata and environment files")
+        if relative.parts == ("Contents",) and stat.S_ISDIR(value.st_mode):
+            has_workshop_contents = True
         if stat.S_ISREG(value.st_mode):
             name = "Contents/" + relative.as_posix()
             content_name(name)
@@ -46,11 +65,15 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
     if not files or len(files) > MAX_FILES or sum(path.stat().st_size for path in files.values()) > MAX_BYTES:
         raise ValueError("Content is empty or exceeds the package size limit")
     check_names(files)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"Output already exists: {output}")
+    metadata = files.get("Contents/workshop.txt")
+    if has_workshop_contents and metadata is not None and has_workshop_item(metadata):
+        raise ValueError("You selected a Workshop root. Pass its Contents subdirectory as the content input.")
+
     # Build complete artifacts before reserving the destination, and roll back
     # handled commit failures. mkdir reserves it without replacing an existing
     # (even empty) directory, unlike a directory rename on POSIX.
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f"Output already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".package-", dir=output.parent) as temporary:
         stage = Path(temporary)
