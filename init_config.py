@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from publisher import Mod, validate_mod
+from publisher import Mod, decode_workshop_configuration, validate_mod
 
 
 def initialize(directory: Path, mod_id: str, item_id: str, app_id: str) -> None:
@@ -46,7 +46,7 @@ def check_existing(path: Path, configuration: dict[str, str]) -> bool:
     if path.is_symlink():
         raise ValueError("Refusing a configuration symlink")
     try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
+        existing = decode_workshop_configuration(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return False
     except (json.JSONDecodeError, UnicodeError):

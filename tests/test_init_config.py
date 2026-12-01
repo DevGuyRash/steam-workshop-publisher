@@ -123,6 +123,40 @@ class InitConfigCLI(unittest.TestCase):
                 self.assertEqual(list(self.repo.iterdir()), [self.config])
                 self.assertEqual(self.config.read_bytes(), original)
 
+    def test_conflicting_repeats_cannot_report_that_existing_settings_match(self):
+        self.assertEqual(self.init().returncode, 0)
+        original = self.config.read_text(encoding="utf-8")
+        settings = json.loads(original)
+        alternatives = {"mod_id": "OtherMod", "item_id": "5678", "app_id": "440",
+                        "archive": "OtherMod-{version}.zip"}
+        for field, other in alternatives.items():
+            expected = f'  "{field}": {json.dumps(settings[field])}'
+            conflict = f'  "{field}": {json.dumps(other)}'
+            for first, second in ((conflict, expected), (expected, conflict)):
+                with self.subTest(field=field, conflicting_value_first=first == conflict):
+                    raw = original.replace(expected, first + ",\n" + second)
+                    self.config.write_text(raw, encoding="utf-8")
+                    before = self.config.read_bytes()
+                    result = self.init()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertFalse(result.stdout)
+                    self.assertIn(f"Conflicting values for {field} in {CONFIG}", result.stderr)
+                    self.assertNotIn(other, result.stderr)
+                    self.assertEqual(self.config.read_bytes(), before)
+                    self.assertEqual(list(self.repo.iterdir()), [self.config])
+
+    def test_identical_repeats_still_match_without_rewriting_the_config(self):
+        self.assertEqual(self.init().returncode, 0)
+        original = self.config.read_text(encoding="utf-8")
+        field = '  "item_id": "1234",\n'
+        self.assertIn(field, original)
+        self.config.write_text(original.replace(field, field * 2), encoding="utf-8")
+        before = self.config.read_bytes()
+        result = self.init()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("already match", result.stdout)
+        self.assertEqual(self.config.read_bytes(), before)
+
     def test_unavailable_parent_and_install_leave_no_output_and_retry(self):
         missing = self.root / "missing"
         result = self.init(repository=missing)

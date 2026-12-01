@@ -26,6 +26,8 @@ if MAX_BYTES < 1:
 MAX_FILES = 10000
 MAX_RELEASE_NOTES_BYTES = 65536
 TEMP_ENV = ("TMPDIR", "TEMP", "TMP")
+REQUIRED_CONFIG_FIELDS = {"mod_id", "item_id", "archive"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"app_id"}
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,27 @@ def gh(*args: str) -> bytes:
     return result.stdout
 
 
+def decode_workshop_configuration(raw: str | bytes) -> object:
+    pairs: list[tuple[str, object]] = []
+
+    def remember_pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal pairs
+        pairs = items
+        return dict(items)
+
+    settings = json.loads(raw, object_pairs_hook=remember_pairs)
+    if isinstance(settings, dict):
+        # The decoder visits children first, so these are the top-level pairs.
+        seen: dict[str, object] = {}
+        for field, value in pairs:
+            if field not in CONFIG_FIELDS:
+                continue
+            if field in seen and seen[field] != value:
+                raise ValueError(f"Conflicting values for {field} in workshop-publisher.json; review the setting before retrying")
+            seen[field] = value
+    return settings
+
+
 def configured_mod(source: str) -> Mod:
     validate_source(source)
     try:
@@ -106,9 +129,8 @@ def configured_mod(source: str) -> Mod:
         raise RuntimeError("Cannot read workshop-publisher.json from the source default branch; initialize and commit its publishing settings, and check source access") from None
     if len(raw) > 65536:
         raise ValueError("Source Workshop configuration exceeds the size limit")
-    settings = json.loads(raw)
-    required = {"mod_id", "item_id", "archive"}
-    if (not isinstance(settings, dict) or not required <= settings.keys() <= required | {"app_id"}
+    settings = decode_workshop_configuration(raw)
+    if (not isinstance(settings, dict) or not REQUIRED_CONFIG_FIELDS <= settings.keys() <= CONFIG_FIELDS
             or not all(isinstance(value, str) for value in settings.values())):
         raise ValueError("workshop-publisher.json needs string mod_id, item_id, archive, and optional app_id fields")
     mod = Mod(source=source, **settings)

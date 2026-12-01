@@ -26,6 +26,8 @@ Desktop cancellation and timeouts terminate and reap only the publisher's native
 
 Initialization writes the complete file before installing it, and never replaces an existing configuration. If a first write fails, fix the reported filesystem problem and rerun the same command. If an existing file is invalid or belongs to another item, review it before retrying. On Linux and macOS, initialize in a checkout on a filesystem that supports hard links.
 
+List each setting once. If repeated entries disagree, review the intended value before removing the other entry. The publisher does not choose between them.
+
 The configuration has this shape.
 
 ```json
