@@ -25,6 +25,7 @@ if MAX_BYTES < 1:
     raise ValueError("WORKSHOP_MAX_BYTES must be positive")
 MAX_FILES = 10000
 MAX_RELEASE_NOTES_BYTES = 65536
+DEFAULT_APP_ID = "108600"
 TEMP_ENV = ("TMPDIR", "TEMP", "TMP")
 REQUIRED_CONFIG_FIELDS = {"mod_id", "item_id", "archive"}
 CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"app_id"}
@@ -36,7 +37,7 @@ class Mod:
     mod_id: str
     item_id: str
     archive: str
-    app_id: str = "108600"
+    app_id: str = DEFAULT_APP_ID
 
 
 def positive_id(value: str, bits: int, label: str) -> str:

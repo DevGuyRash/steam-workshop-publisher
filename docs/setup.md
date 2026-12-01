@@ -39,6 +39,8 @@ The configuration has this shape.
 }
 ```
 
+`app_id` can be omitted from an existing config and defaults to Zomboid's `108600`. Initialization still writes it explicitly for new configs and leaves matching existing files unchanged.
+
 The workflow input selects the source repository. Configuration cannot redirect that source. The default branch owns the current item mapping; release tags own the packaged content. The publisher rechecks the configuration and latest stable release before upload. It never creates another item when authentication or an update fails.
 
 ## Prepare a source release

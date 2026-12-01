@@ -23,7 +23,7 @@ import time
 from unittest.mock import patch
 
 fault, *arguments = sys.argv[1:]
-script, repository, _, item_id = arguments
+script, repository, _, item_id, *_ = arguments
 sys.argv = arguments
 sys.path.insert(0, str(Path(script).parent))
 original_open = Path.open
@@ -76,9 +76,12 @@ class InitConfigCLI(unittest.TestCase):
         self.repo.mkdir()
         self.config = self.repo / CONFIG
 
-    def command(self, item="1234", *, fault=None, repository=None):
+    def command(self, item="1234", *, fault=None, repository=None, app_id=None):
         entry = [str(SCRIPT)] if fault is None else ["-c", FAULT_DRIVER, fault, str(SCRIPT)]
-        return [sys.executable, "-B", *entry, str(repository or self.repo), "ExampleMod", item]
+        command = [sys.executable, "-B", *entry, str(repository or self.repo), "ExampleMod", item]
+        if app_id is not None:
+            command.append(app_id)
+        return command
 
     def init(self, item="1234", **options):
         return subprocess.run(self.command(item, **options), capture_output=True, text=True, timeout=15)
@@ -100,6 +103,39 @@ class InitConfigCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("already match", result.stdout)
         self.assertEqual(self.config.read_bytes(), before)
+
+    def test_existing_config_without_an_app_id_matches_the_default_without_rewrite(self):
+        settings = {"mod_id": "ExampleMod", "item_id": "1234", "archive": "ExampleMod-{version}.zip"}
+        self.config.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        before = self.config.read_bytes()
+        metadata = self.config.stat()
+        for app_id in (None, "108600"):
+            with self.subTest(app_id=app_id):
+                result = self.init(app_id=app_id)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("already match", result.stdout)
+                self.assertFalse(result.stderr)
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertEqual(self.config.stat().st_ino, metadata.st_ino)
+                self.assertEqual(self.config.stat().st_mtime_ns, metadata.st_mtime_ns)
+                self.assertEqual(list(self.repo.iterdir()), [self.config])
+
+    def test_missing_app_default_does_not_mask_other_existing_config_differences(self):
+        settings = {"mod_id": "ExampleMod", "item_id": "1234", "archive": "ExampleMod-{version}.zip"}
+        cases = (({}, "440"), ({"app_id": None}, None), ({"app_id": ""}, None),
+                 ({"app_id": 108600}, None), ({"app_id": "0"}, None), ({"app_id": "440"}, None),
+                 ({"item_id": "5678"}, None), ({"archive": "OtherMod-{version}.zip"}, None),
+                 ({"unexpected": "setting"}, None))
+        for override, app_id in cases:
+            with self.subTest(override=override, app_id=app_id):
+                self.config.write_text(json.dumps({**settings, **override}), encoding="utf-8")
+                before = self.config.read_bytes()
+                result = self.init(app_id=app_id)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertFalse(result.stdout)
+                self.assertIn("instead of overwriting", result.stderr)
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertEqual(list(self.repo.iterdir()), [self.config])
 
     def test_interrupted_first_write_or_sync_leaves_no_config_and_retry_succeeds(self):
         for fault, message in (("write", "injected interrupted write"), ("sync", "injected sync failure")):
