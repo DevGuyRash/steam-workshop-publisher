@@ -55,6 +55,52 @@ class FolderCLI(unittest.TestCase):
         self.run_cli(self.content, "--app-id", "0", "--item-id", "5678", success=False)
         self.run_cli(self.content, "--app-id", "440", "--item-id", "0", success=False)
 
+    def test_dry_run_validates_the_description_without_reporting_replacement(self):
+        description = self.root / "description.txt"
+        description.write_bytes("Fixture café\r\n".encode("utf-8"))
+        sources = (description, self.workshop / "workshop.txt", self.content / "example.lua")
+        before = [path.read_bytes() for path in sources]
+        size = len("Fixture café\n".encode("utf-8"))
+        output = self.run_cli(self.workshop, "--dry-run", "--backend", "desktop", "--offline",
+                              "--description-file", description)
+        self.assertIn(f"Description: replacement validated ({size} bytes; not uploaded)", output)
+        self.assertNotIn("Description: replaced", output)
+        self.assertNotIn("Published", output)
+        self.assertFalse(self.uploads.exists())
+        self.assertEqual([path.read_bytes() for path in sources], before)
+        self.assertEqual(sorted(p.name for p in self.workshop.iterdir()), ["Contents", "workshop.txt"])
+
+    def test_description_replacement_is_reported_only_after_backend_success(self):
+        description = "Fixture café"
+        confirmation = f"Description: replaced ({len(description.encode('utf-8'))} bytes)"
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed):
+                output, diagnostics = io.StringIO(), io.StringIO()
+                before_backend = []
+
+                def publish(*_, **options):
+                    before_backend.append(output.getvalue())
+                    self.assertEqual(options["description"], description)
+                    if not confirmed:
+                        raise RuntimeError("Fixture backend did not confirm the update")
+
+                with patch.object(folder, "publish_content", side_effect=publish) as backend, \
+                     redirect_stdout(output), redirect_stderr(diagnostics):
+                    if confirmed:
+                        folder.publish_folder(self.workshop, None, None, self.root / "steamcmd",
+                                              None, "", True, description=description)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                            folder.publish_folder(self.workshop, None, None, self.root / "steamcmd",
+                                                  None, "", True, description=description)
+
+                backend.assert_called_once()
+                self.assertNotIn("Description: replaced", before_backend[0])
+                self.assertEqual(confirmation in output.getvalue(), confirmed)
+                self.assertEqual("Published content to" in output.getvalue(), confirmed)
+                if confirmed:
+                    self.assertTrue(output.getvalue().endswith("Published content to existing Workshop item 1234\n"))
+
     def test_rejects_missing_item_symlinks_special_files_and_repository_metadata(self):
         (self.workshop / "workshop.txt").write_text("id=0\n")
         self.run_cli(self.workshop, success=False)
