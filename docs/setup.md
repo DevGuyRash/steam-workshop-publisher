@@ -42,7 +42,7 @@ The workflow input selects the source repository. Configuration cannot redirect 
 ## Prepare a source release
 
 1. Build and test the mod in its source repository. The publisher does not run build hooks or execute downloaded source code.
-2. Select the exact Workshop content folder. For Zomboid, its files normally live under `mods/<mod_id>/...`; build-specific directories belong below that mod root.
+2. Select the exact Workshop content folder. For a Zomboid Workshop root with `workshop.txt` beside `Contents`, pass `Contents`, not the root. The files normally live under `mods/<mod_id>/...`; build-specific directories belong below that mod root.
 3. Run `just package /path/to/Contents ExampleMod 1.2.3`. Add `--notes-file /path/to/notes.txt` for custom change notes.
 4. Attach all three generated files from `.local/packages/ExampleMod-1.2.3` to published release `v1.2.3` in the source repository. The files are `ExampleMod-1.2.3.zip`, `manifest.json`, and `release-notes.txt`.
 5. Run `just validate owner/example-mod v1.2.3` to download and check that release with your existing local `gh` login.

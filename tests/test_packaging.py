@@ -22,6 +22,100 @@ class PackageMetadata(unittest.TestCase):
             [sys.executable, str(ROOT / "package.py"), str(content), "ExampleMod", "0.1.1",
              "--out", str(output)], capture_output=True, text=True, timeout=10, env=env)
 
+    def test_workshop_root_requires_explicit_contents_without_staging_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = root / "Workshop" / "Contents"
+            payload = content / "mods/ExampleMod/42/mod.info"
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(b"id=ExampleMod\n")
+            metadata = content.parent / "workshop.txt"
+            metadata.write_bytes(b"version=1\nid=1234567890\ntitle=Example Mod\n")
+            preview = content.parent / "preview.png"
+            preview.write_bytes(b"synthetic preview")
+            sources = {p: p.read_bytes() for p in (payload, metadata, preview)}
+
+            output = root / "new-parent" / "release"
+            result = self.run_package(content.parent, output)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertFalse(result.stdout)
+            self.assertIn("Workshop root", result.stderr)
+            self.assertIn("Contents subdirectory", result.stderr)
+            self.assertFalse(output.parent.exists())
+            self.assertEqual({p: p.read_bytes() for p in sources}, sources)
+
+            result = self.run_package(content, output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with zipfile.ZipFile(output / "ExampleMod-0.1.1.zip") as archive:
+                member = "Contents/mods/ExampleMod/42/mod.info"
+                self.assertEqual(archive.namelist(), [member])
+                self.assertEqual(archive.read(member), sources[payload])
+
+    def test_workshop_lookalikes_keep_their_generic_payload(self):
+        valid = b"version=1\nid=1234567890\n"
+        cases = (
+            ("Contents/data.txt", None, b""),
+            ("data.txt", "workshop.txt", valid),
+            ("Contents", "workshop.txt", valid),
+            ("Contents/data.txt", "workshop.txt", b"An ordinary note about the workshop."),
+            ("Contents/data.txt", "workshop.txt", b"version=1\nid=0\n"),
+            ("Contents/data.txt", "workshop.txt", b"id=1\nid=2\n"),
+            ("Contents/data.txt", "workshop.txt", valid + b"\xff"),
+            ("Contents/data.txt", "workshop.txt", valid + b"x" * 65_536),
+            ("contents/data.txt", "workshop.txt", valid),
+            ("Contents/data.txt", "Workshop.txt", valid),
+            ("nested/Contents/data.txt", "nested/workshop.txt", valid),
+        )
+        for relative, metadata, body in cases:
+            with self.subTest(relative=relative, metadata=metadata, size=len(body)), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                content = root / "content"
+                payloads = {relative: b"original generic payload"}
+                if metadata:
+                    payloads[metadata] = body
+                for name, data in payloads.items():
+                    path = content / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                output = root / "release"
+                result = self.run_package(content, output)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with zipfile.ZipFile(output / "ExampleMod-0.1.1.zip") as archive:
+                    self.assertEqual({name: archive.read(name) for name in archive.namelist()},
+                                     {"Contents/" + name: data for name, data in payloads.items()})
+
+    def test_wrapper_does_not_displace_existing_content_or_output_rejections(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wrapper = root / "Workshop"
+            content = wrapper / "Contents"
+            content.mkdir(parents=True)
+            (content / "mod.txt").write_bytes(b"original")
+            (wrapper / "workshop.txt").write_bytes(b"id=1234567890\n")
+            inside = wrapper / "release"
+            result = self.run_package(wrapper, inside)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("outside the content directory", result.stderr)
+            self.assertFalse(inside.exists())
+
+            outside = root / "old-release"
+            outside.mkdir()
+            prior = outside / "existing.bin"
+            prior.write_bytes(b"leave me alone")
+            result = self.run_package(wrapper, outside)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Output already exists", result.stderr)
+            self.assertEqual(list(outside.iterdir()), [prior])
+            self.assertEqual(prior.read_bytes(), b"leave me alone")
+
+            invalid = content / ".env"
+            invalid.write_bytes(b"not a release input")
+            refused = root / "refused"
+            result = self.run_package(wrapper, refused)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("version-control metadata and environment files", result.stderr)
+            self.assertFalse(refused.exists())
+
     def test_rejects_vcs_metadata_at_every_depth_before_creating_output(self):
         for metadata in (".git", ".hg", ".svn"):
             for prefix in (Path(), Path("mods/example")):
