@@ -95,6 +95,6 @@ A workflow can fail after the content upload if saving the refreshed session fai
 
 ## Adjust limits or retire a previous runner
 
-The default content limit is 1 GiB across at most 10,000 files. Set `WORKSHOP_MAX_BYTES` in the local environment or publisher repository variables for a larger mod. Give the worker enough memory for the largest file and archive. Game and Steam limits still apply.
+The default size limit is 1 GiB for both the expanded content and the release ZIP, with at most 10,000 content files. The packager checks the ZIP after compression, before creating the final release assets. If a ZIP exceeds the limit, reduce the package size or use the same higher `WORKSHOP_MAX_BYTES` in the local packaging environment and the release validator (a repository variable for the cloud workflow). Give the worker enough memory for the largest file and archive. Game and Steam limits still apply.
 
 Verify a real cloud upload before claiming Steam authentication works. Local validation and fake SteamCMD tests do not establish live Steam access. Stop and unregister an obsolete dedicated runner and remove its service and installation when retiring it. Preserve unrelated or shared runners.
