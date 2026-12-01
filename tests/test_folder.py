@@ -55,6 +55,37 @@ class FolderCLI(unittest.TestCase):
         self.run_cli(self.content, "--app-id", "0", "--item-id", "5678", success=False)
         self.run_cli(self.content, "--app-id", "440", "--item-id", "0", success=False)
 
+    def test_explicit_blank_ids_are_invalid_not_workshop_defaults(self):
+        sources = (self.workshop / "workshop.txt", self.content / "example.lua")
+        before = [path.read_bytes() for path in sources]
+        cases = (
+            (self.workshop, ("--item-id", ""), "Workshop updates"),
+            (self.workshop, ("--item-id=",), "Workshop updates"),
+            (self.workshop, ("--app-id", ""), "Steam application"),
+            (self.workshop, ("--app-id=", "--item-id", "5678"), "Steam application"),
+            (self.workshop, ("--app-id=", "--item-id="), "Steam application"),
+            (self.content, ("--app-id", "440", "--item-id", ""), "Workshop updates"),
+            (self.content, ("--app-id=", "--item-id", "5678"), "Steam application"),
+        )
+        for path, args, field in cases:
+            with self.subTest(path=path.name, args=args):
+                output = self.run_cli(path, "--dry-run", *args, success=False)
+                self.assertIn(f"{field} requires a positive decimal ID", output)
+                self.assertNotIn("Validated", output)
+                self.assertFalse(self.uploads.exists())
+                self.assertEqual([path.read_bytes() for path in sources], before)
+
+    def test_explicit_valid_targets_override_workshop_metadata(self):
+        cases = (
+            (("--item-id", "5678"), "108600", "5678"),
+            (("--app-id", "440", "--item-id", "5678"), "440", "5678"),
+        )
+        for args, app_id, item_id in cases:
+            with self.subTest(args=args):
+                output = self.run_cli(self.workshop, "--dry-run", *args)
+                self.assertIn(f"Validated 1 files for Steam app {app_id}, existing Workshop item {item_id}", output)
+                self.assertNotIn("Published", output)
+
     def test_dry_run_validates_the_description_without_reporting_replacement(self):
         description = self.root / "description.txt"
         description.write_bytes("Fixture café\r\n".encode("utf-8"))

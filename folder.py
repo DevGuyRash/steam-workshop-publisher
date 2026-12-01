@@ -10,8 +10,9 @@ import sys
 import tempfile
 
 from content_files import check_names, content_name, content_tree, read_regular, regular_stat
-from publisher import (MAX_BYTES, MAX_FILES, add_backend_arguments, add_description_argument, listing_description, positive_id,
-                       positive_timeout, publish_content, read_description, release_notes, workshop_vdf)
+from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, add_backend_arguments, add_description_argument,
+                       listing_description, positive_id, positive_timeout, publish_content, read_description,
+                       release_notes, workshop_vdf)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -34,7 +35,8 @@ def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple
             if len(ids) != 1:
                 raise ValueError("Workshop metadata needs one existing id= or an explicit --item-id")
             item_id = ids[0]
-        app_id = app_id or "108600"
+        if app_id is None:
+            app_id = DEFAULT_APP_ID
         path /= "Contents"
     if app_id is None or item_id is None:
         raise ValueError("A plain content folder needs --app-id and --item-id for the existing Workshop item")
@@ -138,7 +140,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         notes = args.notes_file.read_bytes().decode("utf-8") if args.notes_file else ""
-        publish_folder(args.folder, args.app_id or None, args.item_id or None, args.steamcmd_dir.expanduser(),
+        publish_folder(args.folder, args.app_id, args.item_id, args.steamcmd_dir.expanduser(),
                        args.username, notes, args.publish, backend=args.backend, runtime_dir=args.runtime_dir,
                        offline=args.offline, timeout=args.timeout, description=read_description(args.description_file))
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
