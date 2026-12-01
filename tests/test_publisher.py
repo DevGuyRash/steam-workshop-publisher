@@ -59,14 +59,14 @@ else:
         (self.root / "latest.json").write_text(json.dumps({"tag_name": tag, "draft": False,
             "prerelease": prerelease, "published_at": "2026-11-10T12:00:00Z"}))
 
-    def package(self, entries=None, files=None):
+    def package(self, entries=None, files=None, *, compression=None):
         entries = entries or [(MEMBER, b"id=ExampleMod\nmodversion=0.1.1\n", stat.S_IFREG | 0o644)]
         archive = self.assets / "ExampleMod-0.1.1.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             for name, data, mode in entries:
                 entry = zipfile.ZipInfo(name)
                 entry.external_attr = mode << 16
-                output.writestr(entry, data)
+                output.writestr(entry, data, compress_type=compression)
         files = files if files is not None else {name: hashlib.sha256(data).hexdigest() for name, data, _ in entries}
         (self.assets / "manifest.json").write_text(json.dumps({"id": "ExampleMod", "version": "0.1.1",
             "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(), "files": files}))
@@ -154,6 +154,95 @@ sys.exit({exit_code})
         self.assertEqual(list(self.root.glob(".workshop-stage-*")), [])
         self.prepare()
         self.assertTrue((self.stage / MEMBER).is_file())
+
+    def test_prepare_streams_compressed_members_through_eof(self):
+        files = {MEMBER: b"id=ExampleMod\n",
+                 "Contents/mods/ExampleMod/42/media/café.bin": b"y" * (256 * 1024 + 7),
+                 "Contents/mods/ExampleMod/42/media/empty.txt": b""}
+        self.package([(name, data, stat.S_IFREG | 0o644) for name, data in files.items()],
+                     compression=zipfile.ZIP_DEFLATED)
+        original = zipfile.ZipExtFile.read
+        reads = {}
+
+        def read(member, size=-1):
+            if not 0 < size <= 256 * 1024:
+                raise AssertionError("unbounded read of an expanded ZIP member")
+            data = original(member, size)
+            reads.setdefault(member.name, []).append(len(data))
+            return data
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(zipfile.ZipExtFile, "read", read):
+            prepare_release("exampleowner/examplemod", "v0.1.1", None, None, self.stage)
+        self.assertEqual(set(reads), set(files))
+        for name, data in files.items():
+            self.assertEqual(reads[name][-1], 0)
+            self.assertEqual(sum(reads[name]), len(data))
+            self.assertEqual((self.stage / name).read_bytes(), data)
+        self.assertGreater(len(reads["Contents/mods/ExampleMod/42/media/café.bin"]), 2)
+
+    def test_prepare_member_io_failure_removes_partial_stage_and_allows_retry(self):
+        large = "Contents/mods/ExampleMod/42/media/texture-fixture.bin"
+        payload = b"y" * (256 * 1024 + 7)
+        self.package([(large, payload, stat.S_IFREG | 0o644)], compression=zipfile.ZIP_DEFLATED)
+        read_member, open_path = zipfile.ZipExtFile.read, Path.open
+
+        for failure in ("read", "write"):
+            with self.subTest(failure=failure):
+                self.stage = self.root / f"stage-{failure}"
+                reads = 0
+                writes = 0
+
+                def read(member, size=-1):
+                    nonlocal reads
+                    reads += 1
+                    if failure == "read" and reads == 2:
+                        raise OSError("injected expanded member read failure")
+                    return read_member(member, size)
+
+                class FailingWriter:
+                    def __init__(self, file):
+                        self.file = file
+
+                    def __enter__(self):
+                        self.file.__enter__()
+                        return self
+
+                    def __exit__(self, *args):
+                        return self.file.__exit__(*args)
+
+                    def write(self, data):
+                        nonlocal writes
+                        writes += 1
+                        if writes == 2:
+                            raise OSError("injected expanded member write failure")
+                        return self.file.write(data)
+
+                def open_file(path, mode="r", *args, **kwargs):
+                    stream = open_path(path, mode, *args, **kwargs)
+                    if failure == "write" and mode == "wb" and path.name == "texture-fixture.bin":
+                        return FailingWriter(stream)
+                    return stream
+
+                with patch.dict(os.environ, self.env, clear=True), patch.object(zipfile.ZipExtFile, "read", read), \
+                     patch.object(Path, "open", open_file):
+                    with self.assertRaisesRegex(OSError, f"injected expanded member {failure} failure"):
+                        prepare_release("exampleowner/examplemod", "v0.1.1", None, None, self.stage)
+                self.assertFalse(self.stage.exists())
+                self.assertEqual(list(self.root.glob(".workshop-stage-*")), [])
+                self.prepare()
+                self.assertEqual((self.stage / large).read_bytes(), payload)
+
+    def test_prepare_digest_mismatch_discarding_private_member_writes(self):
+        payload = b"x" * (256 * 1024 + 7)
+        entries = [(MEMBER, payload, stat.S_IFREG | 0o644)]
+        wrong = hashlib.sha256(payload[:-1] + b"y").hexdigest()
+        self.package(entries, {MEMBER: wrong}, compression=zipfile.ZIP_DEFLATED)
+        self.assertIn("ZIP member differs from its manifest", self.prepare(success=False))
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(list(self.root.glob(".workshop-stage-*")), [])
+        self.package(entries, compression=zipfile.ZIP_DEFLATED)
+        self.prepare()
+        self.assertEqual((self.stage / MEMBER).read_bytes(), payload)
 
     def test_conflicting_config_target_is_rejected_before_release_lookup(self):
         config = self.root / "configuration.json"

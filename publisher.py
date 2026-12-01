@@ -25,6 +25,7 @@ if MAX_BYTES < 1:
     raise ValueError("WORKSHOP_MAX_BYTES must be positive")
 MAX_FILES = 10000
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+MEMBER_CHUNK_BYTES = 256 * 1024
 MAX_RELEASE_NOTES_BYTES = 65536
 DEFAULT_APP_ID = "108600"
 TEMP_ENV = ("TMPDIR", "TEMP", "TMP")
@@ -284,12 +285,16 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
                 mode = info.external_attr >> 16
                 if info.is_dir() or stat.S_ISLNK(mode) or stat.S_IFMT(mode) not in (0, stat.S_IFREG):
                     raise ValueError("ZIP members must be regular files")
-                data = package.read(info)
-                if digest(data) != files[info.filename]:
-                    raise ValueError("ZIP member differs from its manifest")
                 destination = stage.joinpath(*path.parts)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(data)
+                member_hash = hashlib.sha256()
+                with package.open(info) as member:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with destination.open("wb") as target:
+                        while chunk := member.read(MEMBER_CHUNK_BYTES):
+                            member_hash.update(chunk)
+                            target.write(chunk)
+                if member_hash.hexdigest() != files[info.filename]:
+                    raise ValueError("ZIP member differs from its manifest")
         notes = release_notes(notes_path.read_bytes())
         (stage / "release-notes.txt").write_bytes(notes_path.read_bytes())
         (stage / "manifest.json").write_bytes(manifest_path.read_bytes())
