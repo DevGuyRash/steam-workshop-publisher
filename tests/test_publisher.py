@@ -10,7 +10,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
-from publisher import checked_stage
+from publisher import checked_stage, prepare as prepare_release
 
 ROOT = Path(__file__).resolve().parents[1]
 MEMBER = "Contents/mods/ExampleMod/42/mod.info"
@@ -119,6 +119,41 @@ sys.exit({exit_code})
             self.assertNotIn('"' + field + '"', vdf)
         self.assertEqual({p.relative_to(self.stage).as_posix() for p in self.stage.rglob('*') if p.is_file()},
             {MEMBER, "manifest.json", "stage.json", "release-notes.txt", "upload.vdf"})
+
+    def test_prepare_does_not_read_the_downloaded_zip_all_at_once(self):
+        archive = self.assets / "ExampleMod-0.1.1.zip"
+        notes = self.assets / "release-notes.txt"
+        expected_archive = hashlib.sha256(archive.read_bytes()).hexdigest()
+        expected_notes = hashlib.sha256(notes.read_bytes()).hexdigest()
+        original = Path.read_bytes
+
+        def reject_whole_archive(path):
+            if path.parent.name == "downloads" and path.name == archive.name:
+                raise AssertionError("unbounded read of the downloaded ZIP")
+            return original(path)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(Path, "read_bytes", reject_whole_archive):
+            prepare_release("exampleowner/examplemod", "v0.1.1", expected_archive, expected_notes, self.stage)
+        metadata = json.loads((self.stage / "stage.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["archive_sha256"], expected_archive)
+        self.assertEqual(metadata["notes_sha256"], expected_notes)
+        self.assertEqual((self.stage / MEMBER).read_bytes(), b"id=ExampleMod\nmodversion=0.1.1\n")
+
+    def test_prepare_archive_open_failure_cleans_downloads_and_allows_retry(self):
+        original = Path.open
+
+        def open_file(path, mode="r", *args, **kwargs):
+            if mode == "rb" and path.parent.name == "downloads" and path.name == "ExampleMod-0.1.1.zip":
+                raise OSError("injected downloaded ZIP read failure")
+            return original(path, mode, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True), patch.object(Path, "open", open_file):
+            with self.assertRaisesRegex(OSError, "injected downloaded ZIP read failure"):
+                prepare_release("exampleowner/examplemod", "v0.1.1", None, None, self.stage)
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(list(self.root.glob(".workshop-stage-*")), [])
+        self.prepare()
+        self.assertTrue((self.stage / MEMBER).is_file())
 
     def test_conflicting_config_target_is_rejected_before_release_lookup(self):
         config = self.root / "configuration.json"
