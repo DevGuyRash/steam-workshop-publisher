@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path, PurePosixPath
 import stat
+from unicodedata import normalize
 
 
 def content_name(name: str) -> PurePosixPath:
@@ -18,21 +19,26 @@ def content_name(name: str) -> PurePosixPath:
     return path
 
 
+def _portable_key(path: str) -> str:
+    # Canonical caseless matching; keep the original spelling in the archive.
+    return normalize("NFD", normalize("NFD", path).casefold())
+
+
 def check_names(names) -> None:
     seen, files, directories = {}, set(), set()
     for name in names:
         parts = content_name(name).parts
         for index in range(1, len(parts) + 1):
             prefix = "/".join(parts[:index])
-            folded = prefix.casefold()
+            folded = _portable_key(prefix)
             if folded in seen and seen[folded] != prefix:
-                raise ValueError("Content paths collide on a case-insensitive filesystem")
+                raise ValueError("Content paths collide after case folding or Unicode normalization")
             if index < len(parts) and folded in files:
                 raise ValueError("Content uses the same path as a file and a directory")
             if index < len(parts):
                 directories.add(folded)
             seen[folded] = prefix
-        folded = name.casefold()
+        folded = _portable_key(name)
         if folded in files or folded in directories:
             raise ValueError("Content contains duplicate paths or a file/directory collision")
         files.add(folded)
