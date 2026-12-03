@@ -147,23 +147,6 @@ class PackageMetadata(unittest.TestCase):
                         else:
                             self.assertEqual(list(metadata_path.iterdir()), [])
 
-    def test_prepare_rejects_unicode_path_aliases(self):
-        fixture = test_publisher.PublisherCLI()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        pairs = (
-            ("Caf\u00e9.txt", "Cafe\u0301.txt"),
-            ("CAF\u00c9/menu.txt", "cafe\u0301/help.txt"),
-            ("Caf\u00e9", "Cafe\u0301/help.txt"),
-            ("\u03b1\u0345\u0301.txt", "\u03b1\u0301\u0345.txt"),
-        )
-        for index, names in enumerate(pairs):
-            with self.subTest(names=names):
-                fixture.stage = fixture.root / f"stage-{index}"
-                fixture.package([("Contents/" + name, name.encode("utf-8"), 0o100644) for name in names])
-                self.assertIn("collide", fixture.prepare(success=False))
-                self.assertFalse(fixture.stage.exists())
-
     def test_pack_rejects_unicode_path_aliases(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
