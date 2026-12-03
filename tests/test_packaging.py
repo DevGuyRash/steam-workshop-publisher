@@ -13,6 +13,7 @@ import unittest
 import zipfile
 
 import test_publisher
+from package import build as build_package
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -146,6 +147,30 @@ class PackageMetadata(unittest.TestCase):
                         else:
                             self.assertEqual(list(metadata_path.iterdir()), [])
 
+    def test_pack_rejects_unicode_path_aliases(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        pairs = (
+            ("Caf\u00e9.txt", "Cafe\u0301.txt"),
+            ("Caf\u00e9/menu.txt", "Cafe\u0301/help.txt"),
+            ("\u03b1\u0345\u0301.txt", "\u03b1\u0301\u0345.txt"),
+        )
+        for index, names in enumerate(pairs):
+            with self.subTest(names=names):
+                content = root / f"source-{index}"
+                for name in names:
+                    path = content / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode("utf-8"))
+                files = {p.relative_to(content).as_posix() for p in content.rglob("*") if p.is_file()}
+                if not set(names) <= files:
+                    self.skipTest("source filesystem cannot represent both original spellings")
+                output = root / f"release-{index}"
+                with self.assertRaisesRegex(ValueError, "collide"):
+                    build_package(content, "ExampleMod", "0.1.1", output, "Test update")
+                self.assertFalse(output.exists())
+
     def test_normal_package_and_similar_names_pass_release_validation(self):
         fixture = test_publisher.PublisherCLI()
         fixture.setUp()
@@ -153,6 +178,8 @@ class PackageMetadata(unittest.TestCase):
         content = fixture.root / "content"
         payloads = {
             "mods/ExampleMod/42/mod.info": b"id=ExampleMod\nmodversion=0.1.1\n",
+            "locale/Cafe\u0301/1.txt": b"one",
+            "locale/Cafe\u0301/\u2460.txt": b"circled one",
             ".gitignore": b"temporary files\n",
             ".hgignore": b"syntax: glob\n",
             "nested/.svn-notes.txt": b"ordinary documentation\n",

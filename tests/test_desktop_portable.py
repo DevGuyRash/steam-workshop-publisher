@@ -87,16 +87,18 @@ class PortableCommands(unittest.TestCase):
                 self.assertEqual(archive.read("Contents/build/manifest.json"), b"game resource")
             self.assertEqual(set(json.loads((output / "manifest.json").read_text())["files"]), expected)
 
-    def release_boundary(self, member="Contents/example.txt"):
+    def release_boundary(self, member="Contents/example.txt", *additional_members):
         assets = self.root / "assets"
         assets.mkdir(exist_ok=True)
         archive = assets / "ExampleMod-1.2.3.zip"
-        payload = b"verified release content"
+        payloads = {member: b"verified release content"}
+        payloads.update({name: name.encode("utf-8") for name in additional_members})
         with zipfile.ZipFile(archive, "w") as package:
-            package.writestr(member, payload)
+            for name, payload in payloads.items():
+                package.writestr(name, payload)
         (assets / "manifest.json").write_text(json.dumps({"id": "ExampleMod", "version": "1.2.3",
             "archiveSha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            "files": {member: hashlib.sha256(payload).hexdigest()}}), encoding="utf-8")
+            "files": {name: hashlib.sha256(payload).hexdigest() for name, payload in payloads.items()}}), encoding="utf-8")
         (assets / "release-notes.txt").write_bytes(b"Fixture change\r\nSecond line\r\n")
         def github(*arguments):
             if arguments[0] == "api":
@@ -132,6 +134,21 @@ class PortableCommands(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "reserved Windows names"):
                     publisher.prepare("owner/example-mod", "v1.2.3", None, None, stage)
             self.assertFalse(stage.exists(), "Invalid names must be rejected before the stage is committed")
+
+    def test_release_rejects_unicode_path_aliases_before_extraction(self):
+        pairs = (
+            ("Caf\u00e9.txt", "Cafe\u0301.txt"),
+            ("CAF\u00c9/menu.txt", "cafe\u0301/help.txt"),
+            ("Caf\u00e9", "Cafe\u0301/help.txt"),
+            ("\u03b1\u0345\u0301.txt", "\u03b1\u0301\u0345.txt"),
+        )
+        for index, names in enumerate(pairs):
+            stage = self.root / f"stage-{index}"
+            members = tuple("Contents/" + name for name in names)
+            with self.subTest(names=names), patch.object(publisher, "gh", side_effect=self.release_boundary(*members)):
+                with self.assertRaisesRegex(ValueError, "collide"):
+                    publisher.prepare("owner/example-mod", "v1.2.3", None, None, stage)
+                self.assertFalse(stage.exists(), "Colliding names must be rejected before the stage is committed")
 
     def test_folder_and_package_commands_work_without_authentication(self):
         result = self.cli("folder.py", self.content, "--app-id", "440", "--item-id", "1234")
