@@ -49,13 +49,13 @@ The native helper runs under the same Python interpreter in a temporary working 
 
 ## Edit a listing without uploading
 
-`desktop.py listing` changes an existing item's title, description or required items through the same desktop session, without uploading content:
+`desktop.py listing` changes an existing item's title, description, main preview image or required items through the same desktop session, without uploading content:
 
 ```sh
 python3 desktop.py listing --app-id 108600 --item-id 1234567890 --title "New title" --description-file description.txt --unrequire 987654321 --require 555555555
 ```
 
-Give any of `--title` (one line of at most 128 bytes), `--description-file`, and repeatable `--require ITEM_ID` / `--unrequire ITEM_ID`. Title and description go in one item update (`SetItemTitle`, `SetItemDescription`, `SubmitItemUpdate`) with no `SetItemContent`. Required items change through `RemoveDependency` and then `AddDependency`, one confirmed call result per item; Steam must report the same parent and child for each. The SteamCMD backend has no equivalent, so listing edits are desktop-only.
+Give any of `--title` (one line of at most 128 bytes), `--description-file`, `--preview IMAGE` (at most 1 MB, sent with `SetItemPreview`), and repeatable `--require ITEM_ID` / `--unrequire ITEM_ID`. Title, description and preview go in one item update (`SetItemTitle`, `SetItemDescription`, `SubmitItemUpdate`) with no `SetItemContent`. Required items change through `RemoveDependency` and then `AddDependency`, one confirmed call result per item; Steam must report the same parent and child for each. The SteamCMD backend has no equivalent, so listing edits are desktop-only.
 
 Listing edits with required-item changes are not atomic. If Steam reports an error and the helper can return its results, the command exits nonzero and lists changes Steam confirmed, the change it could not confirm, and changes it did not attempt. A lost or mismatched reply does not establish whether the change took effect. If the helper is interrupted before it can report, the outcome may be unknown. The publisher does not retry or undo changes; inspect the listing in Steam before trying again.
 

@@ -439,6 +439,31 @@ class NativeABI(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "desktop Steam session"):
                 folder.create_folder(self.zomboid_folder(root / "steamcmd"), "", True, backend="steamcmd")
 
+    def test_listing_cli_replaces_only_the_preview(self):
+        # Hand-worked expectation: one update to item 1234 that sets the preview path and nothing else.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            preview = root / "new preview.png"
+            preview.write_bytes(b"\x89PNG fixture")
+            record = root / "record.txt"
+            args = [sys.executable, str(root / "desktop.py"), "listing", "--app-id", "440", "--item-id", "1234",
+                    "--offline", "--runtime-dir", str(cache), "--preview", str(preview)]
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "WORKSHOP_TEST_RECORD": str(record)})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Updated Workshop item 1234: preview. No content was uploaded", result.stdout)
+            submitted = dict(line.split("=", 1) for line in record.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(submitted["item"], "1234")
+            self.assertEqual(Path(submitted["preview"]), preview.resolve())
+            self.assertEqual((submitted["created"], submitted["title"], submitted["description"], submitted["content"],
+                              submitted["tags"], submitted["visibility"]), ("0", "", "", "", "", "-1"))
+            big = root / "big.png"
+            big.write_bytes(b"0" * (1024 * 1024 + 1))
+            refused = subprocess.run(args[:-1] + [str(big)], cwd=root, capture_output=True, text=True, timeout=30)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("at most 1 MB", refused.stderr)
+
     def test_native_create_returns_the_new_item_and_first_update_sets_the_listing(self):
         steam = desktop.Steam(self.library, 440)
         try:
@@ -760,7 +785,7 @@ class ListingEdits(unittest.TestCase):
         calls = []
         class FakeSteam:
             def __init__(self, library, app_id): calls.append(("init", app_id))
-            def upload(self, *args): calls.append(("upload",) + args)
+            def upload(self, *args, preview=None): calls.append(("upload",) + args + (preview,))
             def dependency(self, *args): calls.append(("dependency",) + args)
             def close(self): calls.append(("close",))
         with tempfile.TemporaryDirectory() as temporary:
@@ -770,7 +795,7 @@ class ListingEdits(unittest.TestCase):
             out = io.StringIO()
             with patch.object(desktop, "Steam", FakeSteam), patch.object(desktop, "install"), contextlib.redirect_stdout(out):
                 self.assertEqual(desktop.worker(request, Path(temporary)), 0)
-        self.assertEqual(calls[1], ("upload", 108600, 3837554362, None, "", 5, None, "Second Nature"))
+        self.assertEqual(calls[1], ("upload", 108600, 3837554362, None, "", 5, None, "Second Nature", None))
         self.assertEqual(calls[2:4], [("dependency", 3837554362, 3403870858, False, 5), ("dependency", 3837554362, 11, True, 5)],
                          "Removals first, then additions")
         result = json.loads(out.getvalue().strip().removeprefix(desktop.RESULT_PREFIX))

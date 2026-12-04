@@ -24,7 +24,7 @@ static char content[4096], notes[65537], description[8001], title[129];
 static int described, titled, contented, added, removed, last_kind;
 static uint64_t last_parent, last_child, removed_child, added_child;
 static char tags[1024], preview[4096];
-static int created, created_type, tag_count, visibility, previewed;
+static int created, created_type, tag_count, visibility = -1, previewed;
 API void test_reset(int value) { mode=value; shutdowns=submits=callbacks=0; app=0; item=0; content[0]=notes[0]=description[0]=title[0]=0; described=titled=contented=added=removed=last_kind=0; last_parent=last_child=removed_child=added_child=0; tags[0]=preview[0]=0; created=created_type=tag_count=previewed=0; visibility=-1; }
 API int test_created(void) { return created; }
 API int test_created_type(void) { return created_type; }
