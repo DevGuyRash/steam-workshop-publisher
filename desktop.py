@@ -184,15 +184,22 @@ class WorkshopChangeError(RuntimeError):
     """A listing mutation was attempted, but not all changes were confirmed."""
 
 
-def planned_changes(content, title, description, require, unrequire):
-    fields = [name for name, value in (("content", content), ("title", title), ("description", description))
-              if value is not None]
+def planned_changes(content, title, description, require, unrequire, preview=None):
+    fields = [name for name, value in (("content", content), ("title", title), ("description", description),
+                                       ("preview", preview)) if value is not None]
     if fields:
         yield (" and ".join(fields), None, None)
     for add, children in ((False, unrequire), (True, require)):
         verb = "add" if add else "remove"
         for child in children:
             yield (f"{verb} required item {child}", add, child)
+
+
+def checked_preview(preview: Path) -> Path:
+    preview = preview.resolve(strict=True)
+    if not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
+        raise ValueError("The preview must be an image file of at most 1 MB")
+    return preview
 
 
 def run(app_id: str, *, content: Path | None = None, item_id: str | None = None, notes: str = "",
@@ -210,18 +217,19 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
         if visibility not in VISIBILITY:
             raise ValueError("Visibility must be public, friends, private or unlisted")
         if preview is not None:
-            preview = preview.resolve(strict=True)
-            if not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
-                raise ValueError("The preview must be an image file of at most 1 MB")
-    elif tags is not None or visibility is not None or preview is not None:
-        raise ValueError("Tags, visibility and preview are set only when creating an item")
+            preview = checked_preview(preview)
+    elif tags is not None or visibility is not None:
+        raise ValueError("Tags and visibility are set only when creating an item")
+    if preview is not None and not create:
+        preview = checked_preview(preview)
     if title is not None:
         title = listing_title(title)
     require = [positive_id(child, 64, "Required items") for child in require]
     unrequire = [positive_id(child, 64, "Required items") for child in unrequire]
     if set(require) & set(unrequire):
         raise ValueError("An item cannot be both added and removed as required")
-    if not create and (content is not None or title is not None or description is not None or require or unrequire):
+    if not create and (content is not None or title is not None or description is not None or preview is not None
+                       or require or unrequire):
         item_id = positive_id(item_id, 64, "Workshop updates")
     if content is not None:
         content = content.resolve(strict=True)
@@ -291,7 +299,7 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                     raise RuntimeError(f"Workshop item {created} was created, but its first update was not confirmed: {error}. "
                                        f"Check it in Steam, then publish to item {created} instead of creating another")
                 if require or unrequire:
-                    labels = [label for label, _, _ in planned_changes(content, title, description, require, unrequire)]
+                    labels = [label for label, _, _ in planned_changes(content, title, description, require, unrequire, preview)]
                     count = result.get("confirmed_changes")
                     if type(count) is int and 0 <= count < len(labels):
                         confirmed = ", ".join(labels[:count]) or "none"
@@ -328,18 +336,20 @@ def worker(request: Path, runtime: Path):
                       "item_id": str(created), **changes}
             print(RESULT_PREFIX + json.dumps(result), flush=True)
             return 0
-        if content is not None or title is not None or description is not None or changes["require"] or changes["unrequire"]:
+        preview = Path(data["preview"]) if data.get("preview") else None
+        if content is not None or title is not None or description is not None or preview is not None \
+                or changes["require"] or changes["unrequire"]:
             item_id = int(positive_id(data["item_id"], 64, "Workshop updates"))
             confirmed_changes = 0
-            for _, add, child in planned_changes(content, title, description, **changes):
+            for _, add, child in planned_changes(content, title, description, preview=preview, **changes):
                 if add is None:
                     steam.upload(app_id, item_id, Path(content) if content is not None else None, data["notes"],
-                                 data["timeout"], description, title)
+                                 data["timeout"], description, title, preview=preview)
                 else:
                     steam.dependency(item_id, int(child), add, data["timeout"])
                 confirmed_changes += 1
         result = {"ok": True, "backend": "desktop", "app_id": str(app_id), "uploaded": content is not None,
-                  "listing": title is not None or description is not None, **changes}
+                  "listing": title is not None or description is not None or preview is not None, **changes}
         code = 0
     except (ValueError, OSError, RuntimeError, AttributeError) as error:
         result, code = {"ok": False, "error": str(error), "confirmed_changes": confirmed_changes,
@@ -363,6 +373,7 @@ def main():
     listing.add_argument("--item-id", required=True)
     listing.add_argument("--title", help="Replacement title, one line of at most 128 bytes")
     listing.add_argument("--description-file", type=Path, help="UTF-8 text that replaces the description")
+    listing.add_argument("--preview", type=Path, help="Image of at most 1 MB that replaces the main preview image")
     listing.add_argument("--require", action="append", default=[], metavar="ITEM_ID", help="Add a required Workshop item; repeatable")
     listing.add_argument("--unrequire", action="append", default=[], metavar="ITEM_ID", help="Remove a required Workshop item; repeatable")
     listing.add_argument("--offline", action="store_true", help="Use only the cached runtime; Steam itself must still be online")
@@ -378,11 +389,13 @@ def main():
             print(install(runtime_root(args.runtime_dir)))
         elif args.command == "listing":
             description = args.description_file.read_text(encoding="utf-8") if args.description_file else None
-            if args.title is None and description is None and not args.require and not args.unrequire:
-                parser.error("listing needs --title, --description-file, --require or --unrequire")
+            if args.title is None and description is None and args.preview is None and not args.require and not args.unrequire:
+                parser.error("listing needs --title, --description-file, --preview, --require or --unrequire")
             result = run(args.app_id, item_id=args.item_id, runtime=args.runtime_dir, offline=args.offline,
-                         description=description, title=args.title, require=tuple(args.require), unrequire=tuple(args.unrequire))
-            changed = [name for name, done in (("title", args.title is not None), ("description", description is not None)) if done]
+                         description=description, title=args.title, require=tuple(args.require), unrequire=tuple(args.unrequire),
+                         preview=args.preview)
+            changed = [name for name, done in (("title", args.title is not None), ("description", description is not None),
+                                               ("preview", args.preview is not None)) if done]
             changed += [f"required +{child}" for child in result["require"]] + [f"required -{child}" for child in result["unrequire"]]
             print(f"Updated Workshop item {args.item_id}: {', '.join(changed)}. No content was uploaded")
         else:
