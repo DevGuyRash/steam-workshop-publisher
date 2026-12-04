@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -10,9 +11,9 @@ import sys
 import tempfile
 
 from content_files import check_names, content_name, content_tree, read_regular, regular_stat
-from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, add_backend_arguments, add_description_argument,
-                       listing_description, positive_id, positive_timeout, publish_content, read_description,
-                       release_notes, workshop_vdf)
+from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, add_backend_arguments,
+                       add_description_argument, listing_description, listing_tags, listing_title, positive_id,
+                       positive_timeout, publish_content, read_description, release_notes, workshop_vdf)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -41,6 +42,90 @@ def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple
     if app_id is None or item_id is None:
         raise ValueError("A plain content folder needs --app-id and --item-id for the existing Workshop item")
     return path, positive_id(app_id, 32, "Steam application"), positive_id(item_id, 64, "Workshop updates")
+
+
+VISIBILITY_NAMES = {"public": "public", "friends": "friends", "friendsonly": "friends", "private": "private",
+                    "unlisted": "unlisted"}
+
+
+def new_item_listing(path: Path) -> tuple[Path, dict]:
+    """Read a Zomboid Workshop folder that has no item yet: its content and the listing for the new item."""
+    path = path.expanduser()
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("Choose a Project Zomboid Workshop folder")
+    regular_stat(path)
+    path = path.resolve()
+    metadata = path / "workshop.txt"
+    if not (path / "Contents").is_dir() or not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size > 65536:
+        raise ValueError("Creating an item needs a Project Zomboid Workshop folder with Contents and workshop.txt")
+    regular_stat(metadata)
+    values: dict[str, list[str]] = {}
+    for line in metadata.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            values.setdefault(key.strip(), []).append(value)
+    if values.get("id"):
+        raise ValueError(f"workshop.txt already names item {values['id'][0].strip()}; publish to it instead of creating another")
+    if len(values.get("title", [])) != 1:
+        raise ValueError("workshop.txt needs exactly one title= line")
+    visibility = (values.get("visibility") or [""])[0].strip().lower()
+    if visibility not in VISIBILITY_NAMES:
+        raise ValueError("workshop.txt needs visibility=public, friendsOnly, private or unlisted")
+    preview = path / "preview.png"
+    if preview.is_symlink() or not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
+        raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
+    regular_stat(preview)
+    tags = [tag for line in values.get("tags", []) for tag in line.split(";") if tag.strip()]
+    return path, {
+        "title": listing_title(values["title"][0]),
+        "description": listing_description("\n".join(values.get("description", [])).encode("utf-8")),
+        "tags": listing_tags(tags),
+        "visibility": VISIBILITY_NAMES[visibility],
+        "preview": preview,
+    }
+
+
+def record_item_id(metadata: Path, item_id: str) -> None:
+    """Write id= into workshop.txt after its version= line, replacing the file in one step."""
+    lines = metadata.read_text(encoding="utf-8").splitlines(keepends=True)
+    at = next((index + 1 for index, line in enumerate(lines) if line.startswith("version=")), 0)
+    newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+    lines.insert(at, f"id={item_id}{newline}")
+    temporary = metadata.with_name(metadata.name + ".tmp")
+    temporary.write_text("".join(lines), encoding="utf-8", newline="")
+    os.replace(temporary, metadata)
+
+
+def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None = None, runtime_dir: Path | None = None,
+                  offline: bool = False, timeout: float = 180) -> str | None:
+    """Create a new Workshop item from a Zomboid Workshop folder: listing, preview and content in its first update."""
+    notes = release_notes(notes.encode("utf-8"))
+    timeout = positive_timeout(timeout)
+    backend = backend if backend is not None else os.environ.get("WORKSHOP_BACKEND", "auto")
+    if backend not in {"auto", "desktop"}:
+        raise ValueError("Creating an item uses the desktop Steam session; select --backend desktop")
+    root, listing = new_item_listing(path)
+    app_id = DEFAULT_APP_ID
+    stage = Path(tempfile.mkdtemp(prefix="workshop-create-"))
+    try:
+        count, fingerprint = snapshot(root / "Contents", stage / "Contents")
+        print(f"Validated {count} files for Steam app {app_id}, new Workshop item \"{listing['title']}\"")
+        print(f"Content SHA256: {fingerprint}")
+        print(f"Tags: {', '.join(listing['tags']) or 'none'}; visibility: {listing['visibility']}; "
+              f"description: {len(listing['description'].encode('utf-8'))} bytes; preview: {listing['preview'].name}")
+        if not publish:
+            return None
+        from desktop import run
+        print("Using the existing desktop Steam session; no separate login or SteamCMD fallback.", flush=True)
+        result = run(app_id, content=stage / "Contents", notes=notes, runtime=runtime_dir, offline=offline,
+                     timeout=timeout, create=True, **listing)
+        item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
+        record_item_id(root / "workshop.txt", item_id)
+        print(f"Created Workshop item {item_id} and published its content: https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
+        print(f"Wrote id={item_id} to {root / 'workshop.txt'}; later uploads update this item")
+        return item_id
+    finally:
+        shutil.rmtree(stage)
 
 
 def snapshot(source: Path, destination: Path) -> tuple[int, str]:
@@ -134,12 +219,20 @@ def main() -> None:
                         help="Positive finite seconds to wait for upload confirmation (default: 180)")
     add_description_argument(parser)
     add_backend_arguments(parser)
+    parser.add_argument("--create", action="store_true",
+                        help="Create a new item from a Zomboid Workshop folder that has no id= yet (desktop Steam only)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--publish", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
         notes = args.notes_file.read_bytes().decode("utf-8") if args.notes_file else ""
+        if args.create:
+            if args.app_id is not None or args.item_id is not None or args.description_file:
+                parser.error("--create reads the app, listing and description from workshop.txt")
+            create_folder(args.folder, notes, args.publish, backend=args.backend, runtime_dir=args.runtime_dir,
+                          offline=args.offline, timeout=args.timeout)
+            return
         publish_folder(args.folder, args.app_id, args.item_id, args.steamcmd_dir.expanduser(),
                        args.username, notes, args.publish, backend=args.backend, runtime_dir=args.runtime_dir,
                        offline=args.offline, timeout=args.timeout, description=read_description(args.description_file))

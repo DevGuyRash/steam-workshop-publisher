@@ -15,7 +15,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from publisher import listing_description, listing_title, positive_id, release_notes
+from publisher import MAX_PREVIEW_BYTES, listing_description, listing_tags, listing_title, positive_id, release_notes
 from steam_runtime import install, runtime_root
 
 RESULT_PREFIX = "WORKSHOP_DESKTOP_RESULT="
@@ -33,8 +33,22 @@ class DependencyResult(C.Structure):
     _fields_ = [("result", C.c_int32), ("item_id", C.c_uint64), ("child_id", C.c_uint64)]
 
 
-# Steam's call-result IDs: SubmitItemUpdateResult_t, AddUGCDependencyResult_t, RemoveUGCDependencyResult_t.
-SUBMIT_RESULT, ADD_DEPENDENCY_RESULT, REMOVE_DEPENDENCY_RESULT = 3404, 3412, 3413
+class CreateResult(C.Structure):
+    _layout_ = "ms"
+    _pack_ = UpdateResult._pack_
+    _fields_ = [("result", C.c_int32), ("item_id", C.c_uint64), ("legal_required", C.c_bool)]
+
+
+class StringArray(C.Structure):
+    """SteamParamStringArray_t: the tag list passed to SetItemTags."""
+    _fields_ = [("strings", C.POINTER(C.c_char_p)), ("count", C.c_int32)]
+
+
+# Steam's call-result IDs: CreateItemResult_t, SubmitItemUpdateResult_t, AddUGCDependencyResult_t, RemoveUGCDependencyResult_t.
+CREATE_RESULT, SUBMIT_RESULT, ADD_DEPENDENCY_RESULT, REMOVE_DEPENDENCY_RESULT = 3403, 3404, 3412, 3413
+# ERemoteStoragePublishedFileVisibility
+VISIBILITY = {"public": 0, "friends": 1, "private": 2, "unlisted": 3}
+COMMUNITY_FILE = 0  # k_EWorkshopFileTypeCommunity
 
 FAILURES = {2: "Steam reported a general failure", 8: "the app/item parameters or Workshop configuration are invalid",
             9: "the item or content was not found", 15: "the current Steam account lacks permission or a game license",
@@ -103,8 +117,20 @@ class Steam:
             raise RuntimeError(f"Workshop {what} failed (result {result.result}): {reason}")
         return result
 
+    def create(self, app_id: int, timeout: float) -> int:
+        """Create one new, empty Workshop item and return its ID. Called at most once per run."""
+        call = self.call("SteamAPI_ISteamUGC_CreateItem", C.c_uint64,
+                         [C.c_void_p, C.c_uint32, C.c_int])(self.ugc, app_id, COMMUNITY_FILE)
+        if call == 0:
+            raise RuntimeError("Steam refused to create a Workshop item")
+        result = self.wait(call, CreateResult(), CREATE_RESULT, timeout, "item creation")
+        if result.item_id == 0:
+            raise RuntimeError("Steam reported no new item ID. Check the account's Workshop items before retrying")
+        return result.item_id
+
     def upload(self, app_id: int, item_id: int, content: Path | None, notes: str, timeout: float,
-               description: str | None = None, title: str | None = None):
+               description: str | None = None, title: str | None = None, tags: list[str] | None = None,
+               visibility: str | None = None, preview: Path | None = None):
         """One item update. Without content it changes only the given listing fields."""
         handle = self.call("SteamAPI_ISteamUGC_StartItemUpdate", C.c_uint64,
                            [C.c_void_p, C.c_uint32, C.c_uint64])(self.ugc, app_id, item_id)
@@ -119,6 +145,19 @@ class Steam:
         if description is not None and not self.call("SteamAPI_ISteamUGC_SetItemDescription", C.c_bool,
                 [C.c_void_p, C.c_uint64, C.c_char_p])(self.ugc, handle, description.encode("utf-8")):
             raise RuntimeError("Steam refused the Workshop description")
+        if tags is not None:
+            encoded = [tag.encode("utf-8") for tag in tags]
+            array = (C.c_char_p * max(1, len(encoded)))(*encoded)
+            strings = StringArray(C.cast(array, C.POINTER(C.c_char_p)), len(encoded))
+            if not self.call("SteamAPI_ISteamUGC_SetItemTags", C.c_bool,
+                    [C.c_void_p, C.c_uint64, C.POINTER(StringArray), C.c_bool])(self.ugc, handle, C.byref(strings), False):
+                raise RuntimeError("Steam refused the Workshop tags")
+        if visibility is not None and not self.call("SteamAPI_ISteamUGC_SetItemVisibility", C.c_bool,
+                [C.c_void_p, C.c_uint64, C.c_int])(self.ugc, handle, VISIBILITY[visibility]):
+            raise RuntimeError("Steam refused the Workshop visibility")
+        if preview is not None and not self.call("SteamAPI_ISteamUGC_SetItemPreview", C.c_bool,
+                [C.c_void_p, C.c_uint64, C.c_char_p])(self.ugc, handle, str(preview).encode("utf-8")):
+            raise RuntimeError("Steam refused the preview image")
         call = self.call("SteamAPI_ISteamUGC_SubmitItemUpdate", C.c_uint64,
                          [C.c_void_p, C.c_uint64, C.c_char_p])(self.ugc, handle, notes.encode("utf-8"))
         if call == 0:
@@ -158,15 +197,31 @@ def planned_changes(content, title, description, require, unrequire):
 
 def run(app_id: str, *, content: Path | None = None, item_id: str | None = None, notes: str = "",
         runtime: Path | None = None, offline: bool = False, timeout: float = 180, description: str | None = None,
-        title: str | None = None, require: tuple[str, ...] = (), unrequire: tuple[str, ...] = ()) -> dict:
+        title: str | None = None, require: tuple[str, ...] = (), unrequire: tuple[str, ...] = (),
+        create: bool = False, tags: list[str] | None = None, visibility: str | None = None,
+        preview: Path | None = None) -> dict:
     app_id = positive_id(app_id, 32, "Steam application")
+    if create:
+        if item_id is not None or require or unrequire:
+            raise ValueError("Creating an item takes no existing item ID or required-item changes")
+        if content is None or title is None or description is None:
+            raise ValueError("Creating an item needs content, a title and a description")
+        tags = listing_tags(tags or [])
+        if visibility not in VISIBILITY:
+            raise ValueError("Visibility must be public, friends, private or unlisted")
+        if preview is not None:
+            preview = preview.resolve(strict=True)
+            if not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
+                raise ValueError("The preview must be an image file of at most 1 MB")
+    elif tags is not None or visibility is not None or preview is not None:
+        raise ValueError("Tags, visibility and preview are set only when creating an item")
     if title is not None:
         title = listing_title(title)
     require = [positive_id(child, 64, "Required items") for child in require]
     unrequire = [positive_id(child, 64, "Required items") for child in unrequire]
     if set(require) & set(unrequire):
         raise ValueError("An item cannot be both added and removed as required")
-    if content is not None or title is not None or description is not None or require or unrequire:
+    if not create and (content is not None or title is not None or description is not None or require or unrequire):
         item_id = positive_id(item_id, 64, "Workshop updates")
     if content is not None:
         content = content.resolve(strict=True)
@@ -193,7 +248,9 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
             request = work / "request.json"
             request.write_text(json.dumps({"app_id": app_id, "item_id": item_id,
                 "content": str(content) if content is not None else None, "notes": notes, "timeout": timeout,
-                "description": description, "title": title, "require": require, "unrequire": unrequire}), encoding="utf-8")
+                "description": description, "title": title, "require": require, "unrequire": unrequire,
+                "create": create, "tags": tags, "visibility": visibility,
+                "preview": str(preview) if preview is not None else None}), encoding="utf-8")
             env = {key: value for key, value in os.environ.items() if key not in {
                 "GH_TOKEN", "GITHUB_TOKEN", "SOURCE_RELEASES_TOKEN", "STEAM_SESSION_KEY", "STEAM_USERNAME",
                 "STEAM_CONFIG_VDF", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"}}
@@ -207,7 +264,8 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                         process.kill()
                     process.wait()
                 cleanup.callback(reap_helper)
-                deadline = time.monotonic() + timeout + 5
+                # Creating waits for two Steam results: the new item, then its first update.
+                deadline = time.monotonic() + timeout * (2 if create else 1) + 5
                 while cancelled is None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -228,6 +286,10 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
             result = json.loads(messages[0])
             if returncode != 0 or not result.get("ok"):
                 error = result.get("error", "Desktop Steam failed. No SteamCMD fallback was attempted")
+                created = result.get("created_item_id")
+                if created:
+                    raise RuntimeError(f"Workshop item {created} was created, but its first update was not confirmed: {error}. "
+                                       f"Check it in Steam, then publish to item {created} instead of creating another")
                 if require or unrequire:
                     labels = [label for label, _, _ in planned_changes(content, title, description, require, unrequire)]
                     count = result.get("confirmed_changes")
@@ -251,12 +313,21 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
 def worker(request: Path, runtime: Path):
     steam = None
     confirmed_changes = None
+    created = None
     try:
         data = json.loads(request.read_text(encoding="utf-8"))
         app_id = int(positive_id(data["app_id"], 32, "Steam application"))
         steam = Steam(install(runtime, offline=True), app_id)
         content, title, description = data["content"], data.get("title"), data.get("description")
         changes = {"require": data.get("require") or [], "unrequire": data.get("unrequire") or []}
+        if data.get("create"):
+            created = steam.create(app_id, data["timeout"])
+            steam.upload(app_id, created, Path(content), data["notes"], data["timeout"], description, title,
+                         data["tags"], data["visibility"], Path(data["preview"]) if data.get("preview") else None)
+            result = {"ok": True, "backend": "desktop", "app_id": str(app_id), "uploaded": True, "listing": True,
+                      "item_id": str(created), **changes}
+            print(RESULT_PREFIX + json.dumps(result), flush=True)
+            return 0
         if content is not None or title is not None or description is not None or changes["require"] or changes["unrequire"]:
             item_id = int(positive_id(data["item_id"], 64, "Workshop updates"))
             confirmed_changes = 0
@@ -271,7 +342,8 @@ def worker(request: Path, runtime: Path):
                   "listing": title is not None or description is not None, **changes}
         code = 0
     except (ValueError, OSError, RuntimeError, AttributeError) as error:
-        result, code = {"ok": False, "error": str(error), "confirmed_changes": confirmed_changes}, 1
+        result, code = {"ok": False, "error": str(error), "confirmed_changes": confirmed_changes,
+                        "created_item_id": str(created) if created else None}, 1
     finally:
         if steam is not None:
             steam.close()

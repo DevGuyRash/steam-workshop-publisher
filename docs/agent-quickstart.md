@@ -2,7 +2,18 @@
 
 Use this guide from the shared publisher checkout. Supply that checkout or repository URL to the agent along with the mod's packaged content and existing Workshop item ID. The publisher needs no code changes or central registration for another mod.
 
-The tool updates existing Workshop items. Create the first item and configure its listing through the game's supported uploader before using this update workflow. The active Steam account needs the target game license and permission to update that item.
+The tool updates existing Workshop items, and can create the first item for a Project Zomboid Workshop folder through desktop Steam (see below). For other games, create the first item through the game's supported uploader. The active Steam account needs the target game license and permission to update that item.
+
+## Create a Zomboid item
+
+When `workshop.txt` has no `id=` yet, validate the listing and content, then create the item:
+
+```sh
+python3 folder.py "/path/to/Workshop/ExampleMod" --create --dry-run
+python3 folder.py "/path/to/Workshop/ExampleMod" --create --publish --backend desktop
+```
+
+The listing comes from `workshop.txt` (one `title=`, the `description=` lines, `tags=` separated by `;`, and `visibility=public`, `friendsOnly`, `private` or `unlisted`) and `preview.png` of at most 1 MB. Creation calls `CreateItem` once, then one update sets the listing, preview and content. On success the new `id=` is written after `version=`, so later runs update the item instead. If the first update fails, the error names the created item: check it in Steam and publish to that ID rather than creating another. A folder that already has `id=` is refused before Steam is reached.
 
 ## Use a local folder
 
