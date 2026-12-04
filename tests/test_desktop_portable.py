@@ -301,7 +301,7 @@ class NativeABI(unittest.TestCase):
         if os.name == "nt":
             import _ctypes
             cls.addClassCleanup(_ctypes.FreeLibrary, cls.api._handle)
-        for name, result in (("test_reset", None), ("test_shutdowns", C.c_int), ("test_submits", C.c_int), ("test_app", C.c_uint32), ("test_item", C.c_uint64), ("test_content", C.c_char_p), ("test_notes", C.c_char_p), ("test_description", C.c_char_p), ("test_described", C.c_int), ("test_title", C.c_char_p), ("test_titled", C.c_int), ("test_contented", C.c_int), ("test_added", C.c_int), ("test_removed", C.c_int), ("test_removed_child", C.c_uint64), ("test_added_child", C.c_uint64), ("test_dependency_parent", C.c_uint64)):
+        for name, result in (("test_reset", None), ("test_shutdowns", C.c_int), ("test_submits", C.c_int), ("test_app", C.c_uint32), ("test_item", C.c_uint64), ("test_content", C.c_char_p), ("test_notes", C.c_char_p), ("test_description", C.c_char_p), ("test_described", C.c_int), ("test_title", C.c_char_p), ("test_titled", C.c_int), ("test_contented", C.c_int), ("test_added", C.c_int), ("test_removed", C.c_int), ("test_removed_child", C.c_uint64), ("test_added_child", C.c_uint64), ("test_dependency_parent", C.c_uint64), ("test_created", C.c_int), ("test_created_type", C.c_int), ("test_tags", C.c_char_p), ("test_tag_count", C.c_int), ("test_visibility", C.c_int), ("test_preview", C.c_char_p), ("test_previewed", C.c_int)):
             function = getattr(cls.api, name)
             function.restype = result
             function.argtypes = [C.c_int] if name == "test_reset" else []
@@ -347,6 +347,129 @@ class NativeABI(unittest.TestCase):
                     self.assertNotIn("private title canary", result.stderr)
                     self.assertNotIn("private description canary", result.stderr)
                     self.assertNotIn("Updated Workshop", result.stderr)
+
+    def isolated_cli(self, root: Path) -> Path:
+        """Copy the real CLI into root with only the cached Steam library replaced by the stub."""
+        for filename in ("desktop.py", "folder.py", "publisher.py", "content_files.py", "session.py"):
+            shutil.copyfile(ROOT / filename, root / filename)
+        platform = steam_runtime.runtime_platform()
+        member, pinned_digest = steam_runtime.RUNTIMES[platform]
+        cache = root / "cache"
+        library = cache / steam_runtime.VERSION / member
+        library.parent.mkdir(parents=True)
+        shutil.copyfile(self.library, library)
+        runtime_source = (ROOT / "steam_runtime.py").read_text(encoding="utf-8")
+        (root / "steam_runtime.py").write_text(
+            runtime_source.replace(pinned_digest, hashlib.sha256(library.read_bytes()).hexdigest()), encoding="utf-8")
+        return cache
+
+    def zomboid_folder(self, root: Path, extra: str = "") -> Path:
+        workshop = root / "Workshop" / "Example Mod"
+        (workshop / "Contents/mods/Example/42").mkdir(parents=True)
+        (workshop / "Contents/mods/Example/42/mod.info").write_text("name=Example\n", encoding="utf-8")
+        (workshop / "preview.png").write_bytes(b"\x89PNG fixture")
+        (workshop / "workshop.txt").write_text(
+            "version=1\n" + extra + "title=Example ü\ndescription=[h1]Example[/h1]\ndescription=Second line\n"
+            "tags=Build 42;Multiplayer; QoL ;Build 42\nvisibility=friendsOnly\n", encoding="utf-8")
+        return workshop
+
+    def test_folder_create_makes_one_item_with_its_listing_and_records_the_id(self):
+        # Hand-worked expectations: CreateItem once with app 108600 and file type 0 (community); one update
+        # carrying the content, title, both description lines, three distinct trimmed tags, visibility 1
+        # (friendsOnly) and the preview; then id= written right after version=.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            workshop = self.zomboid_folder(root)
+            record = root / "record.txt"
+            args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish", "--backend", "desktop",
+                    "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
+            env = {**os.environ, "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_RECORD": str(record)}
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            submitted = dict(line.split("=", 1) for line in record.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(submitted["created"], "1")
+            self.assertEqual(submitted["type"], "0")
+            self.assertEqual(submitted["app"], "108600")
+            self.assertEqual(submitted["item"], "4242424242424")
+            self.assertEqual(submitted["title"], "Example ü")
+            self.assertEqual(submitted["tags"], "Build 42;Multiplayer;QoL")
+            self.assertEqual(submitted["visibility"], "1")
+            self.assertEqual(Path(submitted["preview"]), (workshop / "preview.png").resolve())
+            self.assertTrue(submitted["content"].endswith("Contents"))
+            self.assertIn("Created Workshop item 4242424242424", result.stdout)
+            self.assertEqual((workshop / "workshop.txt").read_text(encoding="utf-8").splitlines()[:2],
+                             ["version=1", "id=4242424242424"])
+            # A second create refuses before Steam: the folder now names its item.
+            again = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(again.returncode, 1)
+            self.assertIn("already names item 4242424242424", again.stderr)
+
+    def test_folder_create_names_the_created_item_when_its_first_update_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            workshop = self.zomboid_folder(root)
+            before = (workshop / "workshop.txt").read_bytes()
+            args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish", "--backend", "desktop",
+                    "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_MODE": "7"})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Workshop item 4242424242424 was created", result.stderr)
+            self.assertIn("instead of creating another", result.stderr)
+            self.assertEqual((workshop / "workshop.txt").read_bytes(), before)
+
+    def test_folder_create_checks_the_listing_before_steam(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for extra, edit, message in (("id=55\n", None, "already names item 55"),
+                                         ("", "preview", "preview.png"),
+                                         ("", "visibility", "visibility=")):
+                with self.subTest(message=message):
+                    workshop = self.zomboid_folder(root / message.replace("=", "").replace(" ", "_"), extra)
+                    if edit == "preview":
+                        (workshop / "preview.png").unlink()
+                    if edit == "visibility":
+                        text = (workshop / "workshop.txt").read_text(encoding="utf-8").replace("friendsOnly", "everyone")
+                        (workshop / "workshop.txt").write_text(text, encoding="utf-8")
+                    with patch("desktop.run", side_effect=AssertionError("Steam must not be reached")):
+                        with self.assertRaisesRegex(ValueError, message):
+                            folder.create_folder(workshop, "", True, backend="desktop")
+            with self.assertRaisesRegex(ValueError, "desktop Steam session"):
+                folder.create_folder(self.zomboid_folder(root / "steamcmd"), "", True, backend="steamcmd")
+
+    def test_native_create_returns_the_new_item_and_first_update_sets_the_listing(self):
+        steam = desktop.Steam(self.library, 440)
+        try:
+            item = steam.create(440, 1)
+            steam.upload(440, item, Path.cwd() / "content", "First", 1, "Line one\nLine two", "Title ü",
+                         ["Build 42", "QoL"], "friends", Path.cwd() / "preview.png")
+        finally:
+            steam.close()
+        self.assertEqual(item, 4242424242424)
+        self.assertEqual(self.api.test_created(), 1)
+        self.assertEqual(self.api.test_created_type(), 0)
+        self.assertEqual(self.api.test_item(), 4242424242424)
+        self.assertEqual(self.api.test_title().decode("utf-8"), "Title ü")
+        self.assertEqual(self.api.test_description().decode("utf-8"), "Line one\nLine two")
+        self.assertEqual(self.api.test_tags().decode("utf-8"), "Build 42;QoL")
+        self.assertEqual(self.api.test_tag_count(), 2)
+        self.assertEqual(self.api.test_visibility(), 1)
+        self.assertEqual(self.api.test_preview().decode("utf-8"), str(Path.cwd() / "preview.png"))
+        self.assertEqual(self.api.test_submits(), 1)
+
+    def test_native_create_refusals_and_missing_ids_never_report_an_item(self):
+        for mode, message in ((18, "refused to create"), (19, "no new item ID")):
+            with self.subTest(mode=mode):
+                self.api.test_reset(mode)
+                steam = desktop.Steam(self.library, 440)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        steam.create(440, 1)
+                finally:
+                    steam.close()
+                self.assertEqual(self.api.test_submits(), 0)
 
     def test_native_ffi_preserves_app_item_unicode_and_content_only_update(self):
         steam = desktop.Steam(self.library, 440)

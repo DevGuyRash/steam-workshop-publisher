@@ -226,6 +226,21 @@ def listing_title(text: str) -> str:
     return title
 
 
+MAX_PREVIEW_BYTES = 1024 * 1024
+
+
+def listing_tags(tags: list[str]) -> list[str]:
+    """Validate Workshop tags: each one line of at most 255 bytes, without commas, no duplicates."""
+    checked = []
+    for tag in tags:
+        tag = tag.strip()
+        if not tag or len(tag.encode("utf-8")) > 255 or "," in tag or any(ord(c) < 32 or ord(c) == 127 for c in tag):
+            raise ValueError("Each Workshop tag must be one line of at most 255 bytes without commas")
+        if tag not in checked:
+            checked.append(tag)
+    return checked
+
+
 def workshop_vdf(app_id: str, item_id: str, content: Path, notes: str, description: str | None = None) -> str:
     values = {"appid": app_id, "publishedfileid": item_id,
               "contentfolder": str(content), "changenote": notes.replace("\r\n", "\n").replace("\r", "\n")}
