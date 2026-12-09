@@ -196,6 +196,79 @@ print('Success. Published item 1234.')
         self.assertFalse(observed[0].parent.exists())
         self.assertEqual(list(self.uploads.iterdir()), [])
 
+    def prepare_new_item(self):
+        metadata = self.workshop / "workshop.txt"
+        metadata.write_bytes(b"version=1\ntitle=Example\ndescription=Fixture\nvisibility=private\n")
+        preview = self.workshop / "preview.png"
+        preview.write_bytes(b"\x89PNG original preview")
+        return metadata, preview
+
+    def test_create_dry_run_and_input_failure_do_not_retain_a_stage(self):
+        metadata, preview = self.prepare_new_item()
+        before = metadata.read_bytes(), preview.read_bytes()
+        made = []
+        make_directory = tempfile.mkdtemp
+
+        def stage_directory(*args, **kwargs):
+            kwargs.setdefault("dir", self.root)
+            directory = make_directory(*args, **kwargs)
+            made.append(Path(directory))
+            return directory
+
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with patch.object(folder.tempfile, "mkdtemp", side_effect=stage_directory), \
+             patch.object(desktop, "run") as backend, redirect_stdout(output), redirect_stderr(diagnostics):
+            self.assertIsNone(folder.create_folder(self.workshop, "", False))
+            self.assertFalse(self.uploads.exists())
+            (self.content / ".env").write_bytes(b"fixture-only")
+            with self.assertRaisesRegex(ValueError, "packaged content"):
+                folder.create_folder(self.workshop, "", True)
+        backend.assert_not_called()
+        self.assertEqual(len(made), 2)
+        self.assertFalse(any(directory.exists() for directory in made))
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        self.assertNotIn("Upload snapshot", output.getvalue() + diagnostics.getvalue())
+        self.assertEqual((metadata.read_bytes(), preview.read_bytes()), before)
+
+    def test_create_uncertain_handoff_retains_frozen_content_and_preview(self):
+        metadata, preview = self.prepare_new_item()
+        example = self.content / "example.lua"
+        before = metadata.read_bytes()
+        for failure, status in ((RuntimeError("No confirmation"), 1), (SystemExit(143), 143)):
+            with self.subTest(status=status):
+                example.write_bytes(b"return 42\n")
+                preview.write_bytes(b"\x89PNG original preview")
+                output, diagnostics = io.StringIO(), io.StringIO()
+
+                def fail(_app_id, **kwargs):
+                    self.assertTrue(kwargs["create"])
+                    example.write_bytes(b"return 43\n")
+                    preview.write_bytes(b"\x89PNG later preview")
+                    raise failure
+
+                args = ["folder.py", str(self.workshop), "--create", "--publish", "--backend", "desktop", "--offline"]
+                with patch.object(desktop, "run", side_effect=fail) as backend, patch.object(sys, "argv", args), \
+                     redirect_stdout(output), redirect_stderr(diagnostics), self.assertRaises(SystemExit) as stopped:
+                    folder.main()
+                self.assertEqual(stopped.exception.code, status)
+                backend.assert_called_once()
+                selected = backend.call_args.kwargs
+                checked = selected["content"].parent
+                self.assertEqual(checked.parent, self.uploads)
+                if os.name == "posix":
+                    self.assertEqual(checked.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((selected["content"] / "example.lua").read_bytes(), b"return 42\n")
+                self.assertEqual(selected["preview"], checked / "preview.png")
+                self.assertEqual(selected["preview"].read_bytes(), b"\x89PNG original preview")
+                self.assertEqual(example.read_bytes(), b"return 43\n")
+                self.assertEqual(preview.read_bytes(), b"\x89PNG later preview")
+                self.assertEqual(metadata.read_bytes(), before)
+                self.assertIn(f"Upload snapshot: {checked}", output.getvalue())
+                self.assertIn(f"Upload snapshot retained at {checked}", diagnostics.getvalue())
+                self.assertIn("If Steam received the request", diagnostics.getvalue())
+                self.assertIn("instead of running --create again", diagnostics.getvalue())
+                self.assertNotIn("Created Workshop item", output.getvalue())
+
     def test_pre_handoff_validation_failures_remove_partial_snapshots(self):
         with patch.object(desktop, "run") as run:
             (self.content / ".env").write_text("fixture-only")
