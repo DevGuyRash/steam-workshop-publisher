@@ -282,6 +282,10 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
         archive = downloads / archive_name
         manifest_path = downloads / "manifest.json"
         notes_path = downloads / "release-notes.txt"
+        missing = [asset.name for asset in (archive, manifest_path, notes_path) if not asset.is_file()]
+        if missing:
+            raise ValueError(f"Missing required files from GitHub release {mod.source} {tag}: {', '.join(missing)}. "
+                             "Attach the listed files from the matching package to that release and retry.")
         if (archive.stat().st_size > MAX_BYTES or manifest_path.stat().st_size > MAX_MANIFEST_BYTES
                 or notes_path.stat().st_size > MAX_RELEASE_NOTES_BYTES):
             raise ValueError("Release assets exceed the supported size")

@@ -120,6 +120,35 @@ sys.exit({exit_code})
         self.assertEqual({p.relative_to(self.stage).as_posix() for p in self.stage.rglob('*') if p.is_file()},
             {MEMBER, "manifest.json", "stage.json", "release-notes.txt", "upload.vdf"})
 
+    def test_partial_release_download_names_all_missing_assets_for_the_operator(self):
+        self.configuration(archive="Build-{version}.zip")
+        archive = "Build-0.1.1.zip"
+        (self.assets / "ExampleMod-0.1.1.zip").rename(self.assets / archive)
+        originals = {p.name: p.read_bytes() for p in self.assets.iterdir()}
+        temporary = self.root / "validation-tmp"
+        temporary.mkdir()
+        env = {**self.env, "HOME": str(self.root), "USERPROFILE": str(self.root),
+               "TMPDIR": str(temporary), "TEMP": str(temporary), "TMP": str(temporary)}
+        for missing in (("release-notes.txt",), (archive, "manifest.json"), ()):
+            with self.subTest(missing=missing):
+                for name, data in originals.items():
+                    if name in missing:
+                        (self.assets / name).unlink(missing_ok=True)
+                    else:
+                        (self.assets / name).write_bytes(data)
+                result = subprocess.run([sys.executable, str(ROOT / "local.py"), "exampleowner/examplemod", "v0.1.1"],
+                                        env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(list(temporary.iterdir()), [])
+                if missing:
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertFalse(result.stdout)
+                    self.assertIn(f"exampleowner/examplemod v0.1.1: {', '.join(missing)}.", result.stderr)
+                    self.assertIn("Attach the listed files", result.stderr)
+                    self.assertNotIn(str(temporary), result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("Prepared exampleowner/examplemod v0.1.1", result.stdout)
+
     def test_mixed_release_notes_cannot_stage_even_with_a_pin_for_the_swapped_asset(self):
         manifest_path = self.assets / "manifest.json"
         notes_path = self.assets / "release-notes.txt"
