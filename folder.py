@@ -87,13 +87,32 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
 
 def record_item_id(metadata: Path, item_id: str) -> None:
     """Write id= into workshop.txt after its version= line, replacing the file in one step."""
-    lines = metadata.read_text(encoding="utf-8").splitlines(keepends=True)
+    with metadata.open(encoding="utf-8", newline="") as original:
+        lines = original.read().splitlines(keepends=True)
+        mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
     at = next((index + 1 for index, line in enumerate(lines) if line.startswith("version=")), 0)
-    newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
-    lines.insert(at, f"id={item_id}{newline}")
-    temporary = metadata.with_name(metadata.name + ".tmp")
-    temporary.write_text("".join(lines), encoding="utf-8", newline="")
-    os.replace(temporary, metadata)
+    newline = next((end for end in ("\r\n", "\n", "\r") if lines and lines[0].endswith(end)), "\n")
+    if at and at == len(lines) and not lines[-1].endswith(("\n", "\r")):
+        lines.append(f"{newline}id={item_id}")
+    else:
+        lines.insert(at, f"id={item_id}{newline}")
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=metadata.parent,
+                                         prefix=f".{metadata.name}-", suffix=".tmp", delete=False) as target:
+            temporary = Path(target.name)
+            target.writelines(lines)
+        if os.name == "posix":
+            temporary.chmod(mode)
+        os.replace(temporary, metadata)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass  # Report the original save failure even if cleanup is blocked.
 
 
 def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None = None, runtime_dir: Path | None = None,
@@ -120,9 +139,17 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         result = run(app_id, content=stage / "Contents", notes=notes, runtime=runtime_dir, offline=offline,
                      timeout=timeout, create=True, **listing)
         item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
-        record_item_id(root / "workshop.txt", item_id)
-        print(f"Created Workshop item {item_id} and published its content: https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
-        print(f"Wrote id={item_id} to {root / 'workshop.txt'}; later uploads update this item")
+        metadata = root / "workshop.txt"
+        confirmation = (f"Created Workshop item {item_id} and published its content: "
+                        f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
+        try:
+            record_item_id(metadata, item_id)
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(f"{confirmation}\nCould not record id={item_id} in {metadata}: {error}\n"
+                               f"Do not run --create again. Add id={item_id} to {metadata}, "
+                               "then publish without --create to update the existing item.") from error
+        print(confirmation)
+        print(f"Wrote id={item_id} to {metadata}; later uploads update this item")
         return item_id
     finally:
         shutil.rmtree(stage)

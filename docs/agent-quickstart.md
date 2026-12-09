@@ -13,7 +13,7 @@ python3 folder.py "/path/to/Workshop/ExampleMod" --create --dry-run
 python3 folder.py "/path/to/Workshop/ExampleMod" --create --publish --backend desktop
 ```
 
-The listing comes from `workshop.txt` (one `title=`, the `description=` lines, `tags=` separated by `;`, and `visibility=public`, `friendsOnly`, `private` or `unlisted`) and `preview.png` of at most 1 MB. Creation calls `CreateItem` once, then one update sets the listing, preview and content. On success the new `id=` is written after `version=`, so later runs update the item instead. If the first update fails, the error names the created item: check it in Steam and publish to that ID rather than creating another. A folder that already has `id=` is refused before Steam is reached.
+The listing comes from `workshop.txt` (one `title=`, the `description=` lines, `tags=` separated by `;`, and `visibility=public`, `friendsOnly`, `private` or `unlisted`) and `preview.png` of at most 1 MB. Creation calls `CreateItem` once, then one update sets the listing, preview and content. On success the new `id=` is written after `version=`, so later runs update the item instead. If the first update fails, the error names the created item: check it in Steam and publish to that ID rather than creating another. If Steam confirms the first upload but the local write fails, the command reports the published item and its exact `id=` line. Add that line to `workshop.txt` and use the normal update command without `--create`. A folder that already has `id=` is refused before Steam is reached.
 
 ## Use a local folder
 

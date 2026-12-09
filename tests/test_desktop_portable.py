@@ -53,6 +53,17 @@ class PortableCommands(unittest.TestCase):
         self.assertIn("--out", result.stderr)
         self.assertEqual(list(self.content.iterdir()), [self.content / "example.txt"])
 
+    def test_record_item_id_separates_unterminated_final_version(self):
+        metadata = self.root / "workshop.txt"
+        before = "title=Example ü\r\nvisibility=private\r\nversion=1".encode("utf-8")
+        metadata.write_bytes(before)
+        if os.name == "posix":
+            metadata.chmod(0o640)
+        folder.record_item_id(metadata, "4242424242424")
+        self.assertEqual(metadata.read_bytes(), before + b"\r\nid=4242424242424")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(metadata.stat().st_mode), 0o640)
+
     def test_package_rejects_default_nested_and_equal_outputs_without_writing(self):
         for arguments in ((), ("--out", "."), ("--out", "new/output/release")):
             with self.subTest(arguments=arguments):
@@ -381,6 +392,9 @@ class NativeABI(unittest.TestCase):
             root = Path(temporary)
             cache = self.isolated_cli(root)
             workshop = self.zomboid_folder(root)
+            metadata = workshop / "workshop.txt"
+            before = metadata.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8")
+            metadata.write_bytes(before)
             record = root / "record.txt"
             args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish", "--backend", "desktop",
                     "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
@@ -398,12 +412,73 @@ class NativeABI(unittest.TestCase):
             self.assertEqual(Path(submitted["preview"]), (workshop / "preview.png").resolve())
             self.assertTrue(submitted["content"].endswith("Contents"))
             self.assertIn("Created Workshop item 4242424242424", result.stdout)
-            self.assertEqual((workshop / "workshop.txt").read_text(encoding="utf-8").splitlines()[:2],
-                             ["version=1", "id=4242424242424"])
+            self.assertEqual(metadata.read_bytes(), before.replace(
+                b"version=1\r\n", b"version=1\r\nid=4242424242424\r\n", 1))
             # A second create refuses before Steam: the folder now names its item.
             again = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual(again.returncode, 1)
             self.assertIn("already names item 4242424242424", again.stderr)
+
+    def test_folder_create_reports_confirmed_item_when_workshop_txt_replace_fails(self):
+        # Run the real CLI plus native stub; inject only the final metadata replacement failure.
+        driver = """
+import os, runpy, sys
+from pathlib import Path
+program, workshop, *arguments = sys.argv[1:]
+metadata = (Path(workshop) / "workshop.txt").resolve()
+native_replace = os.replace
+def replace(source, target, *args, **kwargs):
+    if Path(target) == metadata:
+        raise PermissionError("fixture blocked the metadata replacement")
+    return native_replace(source, target, *args, **kwargs)
+os.replace = replace
+sys.argv = [program, workshop, *arguments]
+runpy.run_path(program, run_name="__main__")
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            workshop = self.zomboid_folder(root)
+            metadata = workshop / "workshop.txt"
+            before = metadata.read_bytes()
+            old_temp = metadata.with_name("workshop.txt.tmp")
+            old_temp.write_bytes(b"keep this unrelated file")
+            before_entries = set(workshop.iterdir())
+            record = root / "record.txt"
+            base = [sys.executable, str(root / "folder.py"), str(workshop)]
+            args = [*base, "--create", "--publish", "--backend", "desktop",
+                    "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
+            env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                   "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_RECORD": str(record),
+                   "WORKSHOP_TEST_MODE": "0"}
+            result = subprocess.run([sys.executable, "-c", driver, *args[1:]], cwd=root, capture_output=True,
+                                    encoding="utf-8", timeout=30, env={**env, "PYTHONIOENCODING": "utf-8"})
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            item = "4242424242424"
+            submitted = record.read_text(encoding="utf-8")
+            self.assertIn("created=1\n", submitted)
+            self.assertIn(f"item={item}\n", submitted)
+            self.assertIn(f"Created Workshop item {item} and published its content", result.stderr)
+            self.assertIn(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item}", result.stderr)
+            self.assertIn(f"Could not record id={item} in {metadata.resolve()}", result.stderr)
+            self.assertIn("fixture blocked the metadata replacement", result.stderr)
+            self.assertIn(f"Add id={item} to {metadata.resolve()}", result.stderr)
+            self.assertIn("Do not run --create again", result.stderr)
+            self.assertNotIn("Wrote id=", result.stdout + result.stderr)
+            self.assertEqual(metadata.read_bytes(), before)
+            self.assertEqual(set(workshop.iterdir()), before_entries)
+            self.assertEqual(old_temp.read_bytes(), b"keep this unrelated file")
+
+            # Apply the reported recovery, and demonstrate that the folder now targets the existing item.
+            metadata.write_text(f"id={item}\n" + metadata.read_text(encoding="utf-8"), encoding="utf-8")
+            record.unlink()
+            existing = subprocess.run([*base, "--dry-run"], cwd=root, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(existing.returncode, 0, existing.stdout + existing.stderr)
+            self.assertIn(f"existing Workshop item {item}", existing.stdout)
+            duplicate = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(duplicate.returncode, 1, duplicate.stdout + duplicate.stderr)
+            self.assertIn(f"already names item {item}", duplicate.stderr)
+            self.assertFalse(record.exists())
 
     def test_folder_create_names_the_created_item_when_its_first_update_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
