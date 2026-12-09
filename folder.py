@@ -1,6 +1,7 @@
 """Validate or publish an existing Workshop content folder without a registry."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -17,6 +18,47 @@ from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, 
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
+
+
+class _FolderStage:
+    """Own checked file inputs until an upload is confirmed or the operator takes over."""
+
+    def __init__(self, publish: bool, *, creating: bool = False) -> None:
+        self.publish = publish
+        self.creating = creating
+        self.retained = False
+
+    def __enter__(self):
+        prefix = "workshop-create-" if self.creating else "upload-" if self.publish else "workshop-folder-"
+        if self.publish:
+            UPLOAD_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+            regular_stat(UPLOAD_ROOT)
+            # The native backend resolves paths; report and retain the same canonical directory.
+            upload_root = UPLOAD_ROOT.resolve(strict=True)
+            upload_root.chmod(0o700)
+            self.path = Path(tempfile.mkdtemp(prefix=prefix, dir=upload_root))
+        else:
+            self.path = Path(tempfile.mkdtemp(prefix=prefix))
+        return self
+
+    @contextmanager
+    def handoff(self):
+        print(f"Upload snapshot: {self.path}", flush=True)
+        self.retained = True
+        # A backend failure or interruption does not establish whether it handed files to Steam.
+        yield
+        self.retained = False
+
+    def __exit__(self, *_):
+        if not self.retained:
+            shutil.rmtree(self.path)
+            return
+        caution = ("If Steam received the request, it may still be reading these files." if self.creating
+                   else "Steam may still be reading these files.")
+        creation = " If Steam created an item, publish to it instead of running --create again." if self.creating else ""
+        print(f"Upload snapshot retained at {self.path}. {caution} "
+              f"Check the Workshop item and upload status before retrying or removing this directory.{creation}",
+              file=sys.stderr, flush=True)
 
 
 def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple[Path, str, str]:
@@ -125,9 +167,15 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         raise ValueError("Creating an item uses the desktop Steam session; select --backend desktop")
     root, listing = new_item_listing(path)
     app_id = DEFAULT_APP_ID
-    stage = Path(tempfile.mkdtemp(prefix="workshop-create-"))
-    try:
-        count, fingerprint = snapshot(root / "Contents", stage / "Contents")
+    with _FolderStage(publish, creating=True) as stage:
+        content = stage.path / "Contents"
+        count, fingerprint = snapshot(root / "Contents", content)
+        preview = stage.path / "preview.png"
+        preview_bytes = read_regular(listing["preview"], MAX_PREVIEW_BYTES)
+        if len(preview_bytes) > MAX_PREVIEW_BYTES:
+            raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
+        preview.write_bytes(preview_bytes)
+        listing["preview"] = preview
         print(f"Validated {count} files for Steam app {app_id}, new Workshop item \"{listing['title']}\"")
         print(f"Content SHA256: {fingerprint}")
         print(f"Tags: {', '.join(listing['tags']) or 'none'}; visibility: {listing['visibility']}; "
@@ -136,9 +184,10 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
             return None
         from desktop import run
         print("Using the existing desktop Steam session; no separate login or SteamCMD fallback.", flush=True)
-        result = run(app_id, content=stage / "Contents", notes=notes, runtime=runtime_dir, offline=offline,
-                     timeout=timeout, create=True, **listing)
-        item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
+        with stage.handoff():
+            result = run(app_id, content=content, notes=notes, runtime=runtime_dir, offline=offline,
+                         timeout=timeout, create=True, **listing)
+            item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
         metadata = root / "workshop.txt"
         confirmation = (f"Created Workshop item {item_id} and published its content: "
                         f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
@@ -151,8 +200,6 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         print(confirmation)
         print(f"Wrote id={item_id} to {metadata}; later uploads update this item")
         return item_id
-    finally:
-        shutil.rmtree(stage)
 
 
 def snapshot(source: Path, destination: Path) -> tuple[int, str]:
@@ -198,40 +245,23 @@ def publish_folder(path: Path, app_id: str | None, item_id: str | None, steamcmd
         description = listing_description(description.encode("utf-8"))
     timeout = positive_timeout(timeout)
     source, app_id, item_id = content_source(path, app_id, item_id)
-    if publish:
-        UPLOAD_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-        regular_stat(UPLOAD_ROOT)
-        UPLOAD_ROOT.chmod(0o700)
-        stage = Path(tempfile.mkdtemp(prefix="upload-", dir=UPLOAD_ROOT))
-    else:
-        stage = Path(tempfile.mkdtemp(prefix="workshop-folder-"))
-    retained = False
-    try:
-        content = stage / "Contents"
+    with _FolderStage(publish) as stage:
+        content = stage.path / "Contents"
         count, fingerprint = snapshot(source, content)
-        upload = stage / "upload.vdf"
+        upload = stage.path / "upload.vdf"
         upload.write_text(workshop_vdf(app_id, item_id, content, notes), encoding="utf-8")
         print(f"Validated {count} files for Steam app {app_id}, existing Workshop item {item_id}")
         print(f"Content SHA256: {fingerprint}")
         if publish:
-            print(f"Upload snapshot: {stage}", flush=True)
-            retained = True
-            publish_content(content, app_id, item_id, notes, upload, backend=backend,
-                            steamcmd_dir=steamcmd_dir, username=username, runtime_dir=runtime_dir, offline=offline,
-                            timeout=timeout, description=description)
-            retained = False
+            with stage.handoff():
+                publish_content(content, app_id, item_id, notes, upload, backend=backend,
+                                steamcmd_dir=steamcmd_dir, username=username, runtime_dir=runtime_dir,
+                                timeout=timeout, offline=offline, description=description)
             if description is not None:
                 print(f"Description: replaced ({len(description.encode('utf-8'))} bytes)")
             print(f"Published content to existing Workshop item {item_id}")
         elif description is not None:
             print(f"Description: replacement validated ({len(description.encode('utf-8'))} bytes; not uploaded)")
-    finally:
-        if retained:
-            print(f"Upload snapshot retained at {stage}. Steam may still be reading these files. "
-                  "Check the Workshop item and upload status before retrying or removing this directory.",
-                  file=sys.stderr, flush=True)
-        else:
-            shutil.rmtree(stage)
 
 
 def main() -> None:

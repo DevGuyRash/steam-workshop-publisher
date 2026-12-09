@@ -398,7 +398,8 @@ class NativeABI(unittest.TestCase):
             record = root / "record.txt"
             args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish", "--backend", "desktop",
                     "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
-            env = {**os.environ, "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_RECORD": str(record)}
+            env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                   "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_RECORD": str(record)}
             result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             submitted = dict(line.split("=", 1) for line in record.read_text(encoding="utf-8").splitlines() if "=" in line)
@@ -409,8 +410,13 @@ class NativeABI(unittest.TestCase):
             self.assertEqual(submitted["title"], "Example ü")
             self.assertEqual(submitted["tags"], "Build 42;Multiplayer;QoL")
             self.assertEqual(submitted["visibility"], "1")
-            self.assertEqual(Path(submitted["preview"]), (workshop / "preview.png").resolve())
-            self.assertTrue(submitted["content"].endswith("Contents"))
+            content = Path(submitted["content"])
+            self.assertEqual(content.name, "Contents")
+            self.assertEqual(Path(submitted["preview"]), content.parent / "preview.png")
+            self.assertEqual(content.parent.parent, (root / ".local/share/steam-workshop-publisher/uploads").resolve())
+            self.assertIn(f"Upload snapshot: {content.parent}", result.stdout)
+            self.assertFalse(content.parent.exists())
+            self.assertEqual((workshop / "preview.png").read_bytes(), b"\x89PNG fixture")
             self.assertIn("Created Workshop item 4242424242424", result.stdout)
             self.assertEqual(metadata.read_bytes(), before.replace(
                 b"version=1\r\n", b"version=1\r\nid=4242424242424\r\n", 1))
@@ -465,6 +471,8 @@ runpy.run_path(program, run_name="__main__")
             self.assertIn(f"Add id={item} to {metadata.resolve()}", result.stderr)
             self.assertIn("Do not run --create again", result.stderr)
             self.assertNotIn("Wrote id=", result.stdout + result.stderr)
+            self.assertNotIn("Upload snapshot retained", result.stderr)
+            self.assertEqual(list((root / ".local/share/steam-workshop-publisher/uploads").iterdir()), [])
             self.assertEqual(metadata.read_bytes(), before)
             self.assertEqual(set(workshop.iterdir()), before_entries)
             self.assertEqual(old_temp.read_bytes(), b"keep this unrelated file")
@@ -486,14 +494,29 @@ runpy.run_path(program, run_name="__main__")
             cache = self.isolated_cli(root)
             workshop = self.zomboid_folder(root)
             before = (workshop / "workshop.txt").read_bytes()
+            record = root / "record.txt"
             args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish", "--backend", "desktop",
                     "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
-            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30,
-                                    env={**os.environ, "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_MODE": "7"})
+            env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root), "WORKSHOP_TEST_APP_ID": "108600",
+                   "WORKSHOP_TEST_RECORD": str(record), "WORKSHOP_TEST_MODE": "7"}
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual(result.returncode, 1)
             self.assertIn("Workshop item 4242424242424 was created", result.stderr)
             self.assertIn("instead of creating another", result.stderr)
             self.assertEqual((workshop / "workshop.txt").read_bytes(), before)
+            submitted = dict(line.split("=", 1) for line in record.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(submitted["created"], "1")
+            self.assertEqual(submitted["item"], "4242424242424")
+            content = Path(submitted["content"])
+            preview = Path(submitted["preview"])
+            source = workshop / "Contents/mods/Example/42/mod.info"
+            original_content = source.read_bytes()
+            source.write_bytes(b"name=Changed")
+            (workshop / "preview.png").write_bytes(b"\x89PNG later")
+            self.assertEqual((content / "mods/Example/42/mod.info").read_bytes(), original_content)
+            self.assertEqual(preview, content.parent / "preview.png")
+            self.assertEqual(preview.read_bytes(), b"\x89PNG fixture")
+            self.assertIn(f"Upload snapshot retained at {content.parent}", result.stderr)
 
     def test_folder_create_checks_the_listing_before_steam(self):
         with tempfile.TemporaryDirectory() as temporary:
