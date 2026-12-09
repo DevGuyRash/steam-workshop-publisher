@@ -276,7 +276,7 @@ class PackageMetadata(unittest.TestCase):
         stems = [f"painted_panel_slot_{i:05d}_weathered_trimming_normal" for i in range(8_000)]
         limit = 2 * 1024 * 1024
         digest = "0" * 64
-        ids = {"id": "ExampleMod", "version": "0.1.1", "archiveSha256": digest}
+        ids = {"id": "ExampleMod", "version": "0.1.1", "archiveSha256": digest, "notesSha256": digest}
         minimum = {**ids, "files": dict.fromkeys(
             [f"Contents/{folder.as_posix()}/panels/{stem}.png" for stem in stems], digest)}
         size = len((json.dumps(minimum, indent=2) + "\n").replace("\n", os.linesep))
