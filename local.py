@@ -28,13 +28,17 @@ def main() -> None:
     except (ValueError, OSError) as error:
         parser.exit(1, f"Publisher stopped: {error}\n")
     root = Path(__file__).resolve().parent
-    if args.publish:
-        UPLOAD_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-        regular_stat(UPLOAD_ROOT)
-        UPLOAD_ROOT.chmod(0o700)
-        work = Path(tempfile.mkdtemp(prefix="release-", dir=UPLOAD_ROOT))
-    else:
-        work = Path(tempfile.mkdtemp(prefix="workshop-release-"))
+    try:
+        if args.publish:
+            UPLOAD_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+            regular_stat(UPLOAD_ROOT)
+            UPLOAD_ROOT.chmod(0o700)
+            work = Path(tempfile.mkdtemp(prefix="release-", dir=UPLOAD_ROOT))
+        else:
+            work = Path(tempfile.mkdtemp(prefix="workshop-release-"))
+    except (OSError, ValueError) as error:
+        location = f" under {UPLOAD_ROOT}" if args.publish else ""
+        parser.exit(1, f"Publisher stopped: could not create the release staging directory{location}: {error}\n")
     retained = False
     try:
         stage = work / "stage"
