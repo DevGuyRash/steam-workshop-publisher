@@ -33,8 +33,10 @@ class _FolderStage:
         if self.publish:
             UPLOAD_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
             regular_stat(UPLOAD_ROOT)
-            UPLOAD_ROOT.chmod(0o700)
-            self.path = Path(tempfile.mkdtemp(prefix=prefix, dir=UPLOAD_ROOT))
+            # The native backend resolves paths; report and retain the same canonical directory.
+            upload_root = UPLOAD_ROOT.resolve(strict=True)
+            upload_root.chmod(0o700)
+            self.path = Path(tempfile.mkdtemp(prefix=prefix, dir=upload_root))
         else:
             self.path = Path(tempfile.mkdtemp(prefix=prefix))
         return self

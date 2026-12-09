@@ -230,6 +230,31 @@ print('Success. Published item 1234.')
         self.assertNotIn("Upload snapshot", output.getvalue() + diagnostics.getvalue())
         self.assertEqual((metadata.read_bytes(), preview.read_bytes()), before)
 
+    @unittest.skipUnless(os.name == "posix", "directory alias fixture uses a POSIX symlink")
+    def test_create_reports_the_canonical_snapshot_passed_to_the_backend(self):
+        self.prepare_new_item()
+        real = self.root / "real"
+        real.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(real, target_is_directory=True)
+        output, diagnostics = io.StringIO(), io.StringIO()
+        submitted = []
+
+        def pending(_app_id, *, content, **_):
+            submitted.append(content.resolve(strict=True).parent)
+            raise RuntimeError("Fixture upload is unconfirmed")
+
+        with patch.object(folder, "UPLOAD_ROOT", alias / "uploads"), \
+             patch.object(desktop, "run", side_effect=pending), \
+             redirect_stdout(output), redirect_stderr(diagnostics):
+            with self.assertRaisesRegex(RuntimeError, "Fixture upload is unconfirmed"):
+                folder.create_folder(self.workshop, "", True, backend="desktop")
+        stage, = submitted
+        self.assertEqual(stage.parent, (real / "uploads").resolve(strict=True))
+        self.assertIn(f"Upload snapshot: {stage}\n", output.getvalue())
+        self.assertIn(f"Upload snapshot retained at {stage}.", diagnostics.getvalue())
+        self.assertEqual((stage / "Contents" / "example.lua").read_bytes(), b"return 42\n")
+
     def test_create_uncertain_handoff_retains_frozen_content_and_preview(self):
         metadata, preview = self.prepare_new_item()
         example = self.content / "example.lua"
