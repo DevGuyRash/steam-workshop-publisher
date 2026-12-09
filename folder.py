@@ -61,6 +61,15 @@ class _FolderStage:
               file=sys.stderr, flush=True)
 
 
+def _workshop_values(lines: list[str]) -> dict[str, list[str]]:
+    values: dict[str, list[str]] = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator:
+            values.setdefault(key.strip(), []).append(value)
+    return values
+
+
 def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple[Path, str, str]:
     path = path.expanduser()
     if path.is_symlink() or not path.is_dir():
@@ -72,12 +81,11 @@ def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple
         if metadata.is_symlink() or metadata.stat().st_size > 65536:
             raise ValueError("Invalid Workshop metadata file")
         regular_stat(metadata)
-        ids = [line.partition("=")[2].strip() for line in metadata.read_text(encoding="utf-8").splitlines()
-               if line.startswith("id=")]
+        ids = _workshop_values(metadata.read_text(encoding="utf-8").splitlines()).get("id", [])
         if item_id is None:
             if len(ids) != 1:
                 raise ValueError("Workshop metadata needs one existing id= or an explicit --item-id")
-            item_id = ids[0]
+            item_id = ids[0].strip()
         if app_id is None:
             app_id = DEFAULT_APP_ID
         path /= "Contents"
@@ -101,11 +109,7 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
     if not (path / "Contents").is_dir() or not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size > 65536:
         raise ValueError("Creating an item needs a Project Zomboid Workshop folder with Contents and workshop.txt")
     regular_stat(metadata)
-    values: dict[str, list[str]] = {}
-    for line in metadata.read_text(encoding="utf-8").splitlines():
-        key, separator, value = line.partition("=")
-        if separator:
-            values.setdefault(key.strip(), []).append(value)
+    values = _workshop_values(metadata.read_text(encoding="utf-8").splitlines())
     if values.get("id"):
         raise ValueError(f"workshop.txt already names item {values['id'][0].strip()}; publish to it instead of creating another")
     if len(values.get("title", [])) != 1:
@@ -127,11 +131,30 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
     }
 
 
-def record_item_id(metadata: Path, item_id: str) -> None:
-    """Write id= into workshop.txt after its version= line, replacing the file in one step."""
+class _ItemIDConflict(ValueError):
+    """The reread Workshop metadata already contains conflicting IDs."""
+
+
+def record_item_id(metadata: Path, item_id: str) -> bool:
+    """Record a confirmed ID if not already saved, returning whether the file changed."""
     with metadata.open(encoding="utf-8", newline="") as original:
         lines = original.read().splitlines(keepends=True)
         mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
+    # The user can save workshop.txt while Steam is replying. Honor any ID already
+    # visible on this read; the later replace is not a compare-and-swap.
+    ids = _workshop_values(lines).get("id", [])
+    if ids:
+        if len(ids) != 1:
+            raise _ItemIDConflict("multiple id= entries; existing metadata left unchanged")
+        try:
+            existing = positive_id(ids[0].strip(), 64, "The existing Workshop item")
+        except ValueError as error:
+            raise _ItemIDConflict("invalid id= entry; existing metadata left unchanged") from error
+        if existing != item_id:
+            raise _ItemIDConflict(f"different Workshop item already recorded (id={existing}); "
+                                  "existing metadata left unchanged")
+        return False
+
     at = next((index + 1 for index, line in enumerate(lines) if line.startswith("version=")), 0)
     newline = next((end for end in ("\r\n", "\n", "\r") if lines and lines[0].endswith(end)), "\n")
     if at and at == len(lines) and not lines[-1].endswith(("\n", "\r")):
@@ -155,6 +178,7 @@ def record_item_id(metadata: Path, item_id: str) -> None:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass  # Report the original save failure even if cleanup is blocked.
+    return True
 
 
 def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None = None, runtime_dir: Path | None = None,
@@ -192,13 +216,21 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         confirmation = (f"Created Workshop item {item_id} and published its content: "
                         f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
         try:
-            record_item_id(metadata, item_id)
-        except (OSError, UnicodeError) as error:
+            wrote_id = record_item_id(metadata, item_id)
+        except (OSError, UnicodeError, _ItemIDConflict) as error:
+            if isinstance(error, _ItemIDConflict):
+                recovery = ("Review the existing id= entries. To use the newly created item, "
+                            f"set exactly one id={item_id} in {metadata}, then publish without --create.")
+            else:
+                recovery = (f"Add id={item_id} to {metadata}, "
+                            "then publish without --create to update the existing item.")
             raise RuntimeError(f"{confirmation}\nCould not record id={item_id} in {metadata}: {error}\n"
-                               f"Do not run --create again. Add id={item_id} to {metadata}, "
-                               "then publish without --create to update the existing item.") from error
+                               f"Do not run --create again. {recovery}") from error
         print(confirmation)
-        print(f"Wrote id={item_id} to {metadata}; later uploads update this item")
+        if wrote_id:
+            print(f"Wrote id={item_id} to {metadata}; later uploads update this item")
+        else:
+            print(f"id={item_id} is already recorded in {metadata}; existing metadata left unchanged")
         return item_id
 
 

@@ -116,6 +116,40 @@ class LocalRelease(unittest.TestCase):
         self.assertFalse(observed[0].parent.exists())
         self.assertEqual(list(self.uploads.iterdir()), [])
 
+    def assert_release_staging_failed(self, *, publish):
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with patch.object(release.subprocess, "run") as prepare, patch.object(release, "upload") as backend, \
+             redirect_stdout(output), redirect_stderr(diagnostics), self.assertRaises(SystemExit) as stopped:
+            self.invoke(publish=publish)
+        self.assertEqual(stopped.exception.code, 1)
+        prepare.assert_not_called()
+        backend.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+        error = diagnostics.getvalue()
+        self.assertIn("could not create the release staging directory", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("Steam may still be reading", error)
+        return error
+
+    def test_existing_file_blocks_release_staging_without_touching_the_file(self):
+        sentinel = b"do not replace this file"
+        self.uploads.write_bytes(sentinel)
+        error = self.assert_release_staging_failed(publish=True)
+        self.assertIn(str(self.uploads), error)
+        self.assertEqual(self.uploads.read_bytes(), sentinel)
+
+    def test_temporary_release_staging_failure_has_no_prepare_or_backend(self):
+        for publish in (False, True):
+            with self.subTest(publish=publish), \
+                 patch.object(release.tempfile, "mkdtemp", side_effect=PermissionError("fixture staging denied")):
+                error = self.assert_release_staging_failed(publish=publish)
+                self.assertIn("fixture staging denied", error)
+                if publish:
+                    self.assertIn(str(self.uploads), error)
+                    self.assertEqual(list(self.uploads.iterdir()), [])
+                else:
+                    self.assertFalse(self.uploads.exists())
+
     def test_preparation_failure_cleans_its_snapshot_without_starting_a_backend(self):
         self.fixture.latest(prerelease=True)
         with patch.object(desktop, "run") as backend:

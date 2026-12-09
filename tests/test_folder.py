@@ -203,6 +203,79 @@ print('Success. Published item 1234.')
         preview.write_bytes(b"\x89PNG original preview")
         return metadata, preview
 
+    def create_with_editor_save(self, item_id, edited):
+        metadata, _ = self.prepare_new_item()
+        original = metadata.read_bytes()
+        saved = []
+        output, diagnostics = io.StringIO(), io.StringIO()
+
+        def confirm(app_id, *, create, **_):
+            self.assertEqual(app_id, "108600")
+            self.assertTrue(create)
+            self.assertEqual(metadata.read_bytes(), original)
+            # Editors can save by replacing the original while the desktop upload is in flight.
+            replacement = metadata.with_name("editor-save.tmp")
+            replacement.write_bytes(edited)
+            replacement.replace(metadata)
+            stamp = 1_000_000_000_000_000_000
+            os.utime(metadata, ns=(stamp, stamp))
+            saved.append(metadata.stat())
+            return {"ok": True, "uploaded": True, "item_id": item_id}
+
+        args = ["folder.py", str(self.workshop), "--create", "--publish", "--backend", "desktop",
+                "--offline", "--runtime-dir", str(self.root / "unused-runtime")]
+        with patch.object(desktop, "run", side_effect=confirm) as backend, patch.object(sys, "argv", args), \
+             redirect_stdout(output), redirect_stderr(diagnostics):
+            try:
+                folder.main()
+            except SystemExit as stopped:
+                status = stopped.code
+            else:
+                status = 0
+        backend.assert_called_once()
+        self.assertEqual(list(self.uploads.iterdir()), [], "Steam confirmed the upload; this is only a local receipt")
+        self.assertEqual(sorted(p.name for p in self.workshop.iterdir()), ["Contents", "preview.png", "workshop.txt"])
+        before, = saved
+        after = metadata.stat()
+        actual = status, metadata.read_bytes(), (after.st_ino, after.st_mtime_ns, after.st_mode)
+        saved_identity = before.st_ino, before.st_mtime_ns, before.st_mode
+        return actual, saved_identity, output.getvalue(), diagnostics.getvalue()
+
+    def test_create_does_not_rewrite_a_matching_receipt_saved_during_upload(self):
+        item_id = "4242424242424"
+        edited = (f"version=1\r\ntitle=Édité during upload\r\nvisibility=private\r\n"
+                  f"id={item_id}\r\ndescription=Leave these lines and the missing final newline alone").encode("utf-8")
+        actual, saved, output, diagnostics = self.create_with_editor_save(item_id, edited)
+        self.assertEqual(actual, (0, edited, saved), output + diagnostics)
+        self.assertIn(f"Created Workshop item {item_id} and published its content", output)
+        self.assertIn(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}", output)
+        self.assertNotIn(f"Wrote id={item_id}", output)
+
+    def test_create_preserves_different_or_ambiguous_receipts_saved_during_upload(self):
+        item_id, other = "4242424242424", "9000000000001"
+        cases = (
+            ((other,), "different Workshop item"),
+            ((item_id, item_id), "multiple id="),
+            ((other, item_id), "multiple id="),
+            (("not-a-valid-id",), "invalid id="),
+        )
+        for ids, reason in cases:
+            with self.subTest(ids=ids):
+                id_lines = "".join(f"id={value}\r\n" for value in ids)
+                edited = ("version=1\r\ntitle=Édité during upload\r\nvisibility=private\r\n" +
+                          id_lines + "description=Keep the editor’s current bytes").encode("utf-8")
+                actual, saved, output, diagnostics = self.create_with_editor_save(item_id, edited)
+                self.assertEqual(actual, (1, edited, saved), output + diagnostics)
+                self.assertIn(f"Created Workshop item {item_id} and published its content", diagnostics)
+                self.assertIn(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}", diagnostics)
+                self.assertIn("workshop.txt", diagnostics)
+                self.assertIn(reason, diagnostics)
+                if ids == (other,):
+                    self.assertIn(other, diagnostics)
+                self.assertIn("Do not run --create again", diagnostics)
+                self.assertNotIn(f"Add id={item_id} to", diagnostics)
+                self.assertNotIn(f"Wrote id={item_id}", output + diagnostics)
+
     def test_create_dry_run_and_input_failure_do_not_retain_a_stage(self):
         metadata, preview = self.prepare_new_item()
         before = metadata.read_bytes(), preview.read_bytes()
