@@ -169,6 +169,12 @@ def load_manifest(path: Path) -> dict:
     return manifest
 
 
+def check_manifest_notes(manifest: dict, actual_hash: str) -> None:
+    # Older producers only bound the ZIP. A present field, even null, is a claim.
+    if "notesSha256" in manifest and manifest["notesSha256"] != actual_hash:
+        raise ValueError("release-notes.txt does not match notesSha256 in manifest.json; use notes from the same package")
+
+
 def manifest_files(manifest: dict, mod: Mod, version: str) -> dict[str, str]:
     if manifest.get("id") != mod.mod_id or manifest.get("version") != version:
         raise ValueError("Manifest identity does not match the source mod and release tag")
@@ -280,7 +286,8 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
                 or notes_path.stat().st_size > MAX_RELEASE_NOTES_BYTES):
             raise ValueError("Release assets exceed the supported size")
         actual_archive_hash = file_sha256(archive)
-        actual_notes_hash = digest(notes_path.read_bytes())
+        notes_bytes = notes_path.read_bytes()
+        actual_notes_hash = digest(notes_bytes)
         if ((archive_hash is not None and actual_archive_hash != archive_hash)
                 or (notes_hash is not None and actual_notes_hash != notes_hash)):
             raise ValueError("Release assets differ from the passing source build")
@@ -288,6 +295,8 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
         manifest = load_manifest(manifest_path)
         if manifest.get("archiveSha256") != archive_hash:
             raise ValueError("Archive differs from its manifest")
+        check_manifest_notes(manifest, actual_notes_hash)
+        notes = release_notes(notes_bytes)
         files = manifest_files(manifest, mod, version)
         with zipfile.ZipFile(archive) as package:
             members = package.infolist()
@@ -310,8 +319,7 @@ def prepare(source: str, tag: str, archive_hash: str | None, notes_hash: str | N
                             target.write(chunk)
                 if member_hash.hexdigest() != files[info.filename]:
                     raise ValueError("ZIP member differs from its manifest")
-        notes = release_notes(notes_path.read_bytes())
-        (stage / "release-notes.txt").write_bytes(notes_path.read_bytes())
+        (stage / "release-notes.txt").write_bytes(notes_bytes)
         (stage / "manifest.json").write_bytes(manifest_path.read_bytes())
         (stage / "stage.json").write_text(json.dumps({"source": mod.source, "tag": tag,
             "configuration": asdict(mod),
@@ -345,8 +353,10 @@ def checked_stage(stage: Path) -> tuple[Mod, str]:
         if file_sha256(stage / name) != expected_hash:
             raise ValueError("Staging content changed")
     notes_bytes = (stage / "release-notes.txt").read_bytes()
-    if digest(notes_bytes) != checked_digest(metadata["notes_sha256"]):
+    actual_notes_hash = digest(notes_bytes)
+    if actual_notes_hash != checked_digest(metadata["notes_sha256"]):
         raise ValueError("Staging change notes changed")
+    check_manifest_notes(manifest, actual_notes_hash)
     if (stage / "upload.vdf").read_text(encoding="utf-8") != vdf(mod, stage, notes_bytes.decode("utf-8")):
         raise ValueError("Workshop upload configuration changed")
     return mod, metadata["tag"]

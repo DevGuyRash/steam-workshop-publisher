@@ -120,6 +120,49 @@ sys.exit({exit_code})
         self.assertEqual({p.relative_to(self.stage).as_posix() for p in self.stage.rglob('*') if p.is_file()},
             {MEMBER, "manifest.json", "stage.json", "release-notes.txt", "upload.vdf"})
 
+    def test_mixed_release_notes_cannot_stage_even_with_a_pin_for_the_swapped_asset(self):
+        manifest_path = self.assets / "manifest.json"
+        notes_path = self.assets / "release-notes.txt"
+        manifest = json.loads(manifest_path.read_bytes())
+        current, stale = b"Release v0.1.1\r\n", b"Release v0.1.0\r\n"
+        current_hash, stale_hash = (hashlib.sha256(data).hexdigest() for data in (current, stale))
+        manifest["notesSha256"] = current_hash
+        raw_manifest = json.dumps(manifest).encode()
+        manifest_path.write_bytes(raw_manifest)
+        notes_path.write_bytes(stale)
+        for extra in ((), ("--notes-sha256", stale_hash)):
+            with self.subTest(extra=extra):
+                self.assertIn("release-notes.txt does not match notesSha256", self.prepare(*extra, success=False))
+                self.assertFalse(self.stage.exists())
+                self.assertEqual(list(self.root.glob(".workshop-stage-*")), [])
+        self.assertEqual(manifest_path.read_bytes(), raw_manifest)
+        self.assertEqual(notes_path.read_bytes(), stale)
+        notes_path.write_bytes(current)
+        self.assertIn("differ from the passing source build", self.prepare("--notes-sha256", stale_hash, success=False))
+        self.assertFalse(self.stage.exists())
+        self.prepare("--notes-sha256", current_hash)
+        self.assertEqual((self.stage / "release-notes.txt").read_bytes(), current)
+        self.assertIn('"changenote" "Release v0.1.1\\n"', (self.stage / "upload.vdf").read_text())
+
+        # A separately invoked upload must also recheck the binding before using the stage.
+        manifest["notesSha256"] = stale_hash
+        (self.stage / "manifest.json").write_text(json.dumps(manifest))
+        with patch.dict(os.environ, self.env), self.assertRaisesRegex(ValueError, "does not match notesSha256"):
+            checked_stage(self.stage)
+
+    def test_only_absent_notes_binding_is_legacy(self):
+        path = self.assets / "manifest.json"
+        legacy = json.loads(path.read_bytes())
+        self.assertNotIn("notesSha256", legacy)
+        for invalid in (None, "", 0, "A" * 64):
+            with self.subTest(invalid=invalid):
+                path.write_text(json.dumps({**legacy, "notesSha256": invalid}))
+                self.assertIn("release-notes.txt does not match notesSha256", self.prepare(success=False))
+                self.assertFalse(self.stage.exists())
+        path.write_text(json.dumps(legacy))
+        self.prepare()
+        self.assertEqual((self.stage / "release-notes.txt").read_bytes(), (self.assets / "release-notes.txt").read_bytes())
+
     def test_prepare_does_not_read_the_downloaded_zip_all_at_once(self):
         archive = self.assets / "ExampleMod-0.1.1.zip"
         notes = self.assets / "release-notes.txt"

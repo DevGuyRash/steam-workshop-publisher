@@ -53,18 +53,21 @@ The workflow input selects the source repository. Configuration cannot redirect 
 
 The output directory must be outside the selected content tree so later releases cannot include previous archives and manifests. If you run `package.py` from inside the content directory, use a new sibling destination, for example `python3 /path/to/package.py . ExampleMod 1.2.3 --out ../releases/ExampleMod-1.2.3`. Otherwise the default output would be inside the content and the command stops before writing anything. If an older version already wrote releases inside your content, move those generated release directories outside it before repackaging.
 
-The ZIP contains `Contents/<relative content path>`. The manifest contains the mod ID, stable version, archive SHA256, and each member's SHA256. Source repositories with an existing verified build can produce the same format directly.
+The ZIP contains `Contents/<relative content path>`. The manifest records the mod ID, stable version, and SHA256 digests of the ZIP, its members, and the exact bytes of `release-notes.txt` (before any line-ending normalization). This catches a notes file accidentally attached from a different package. To change the notes, pass `--notes-file` when packaging, then attach the three matching files. Source repositories with an existing build can produce the same format directly.
 
 ```json
 {
   "id": "ExampleMod",
   "version": "1.2.3",
   "archiveSha256": "<SHA256 of ExampleMod-1.2.3.zip>",
+  "notesSha256": "<lowercase SHA256 of release-notes.txt>",
   "files": {
     "Contents/mods/ExampleMod/42/mod.info": "<SHA256 of that file>"
   }
 }
 ```
+
+Manifests from older or external producers may omit `notesSha256`. They still validate, but cannot detect swapped notes on their own. An explicit `publisher.py prepare --notes-sha256 <digest>` always checks the downloaded notes; when the manifest also supplies a digest, both must match.
 
 The packager accepts regular files and rejects symlinks, special files, Git, Mercurial, Subversion metadata, and environment files at every depth. It rejects invalid input before creating release assets. Keep game libraries, credentials, saves, and downloaded dependencies outside the chosen content directory. Drafts, prereleases, older tags, changed staged files, and mismatched hashes cannot upload through the release path.
 

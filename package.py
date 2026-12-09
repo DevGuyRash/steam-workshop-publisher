@@ -11,7 +11,7 @@ import stat
 import tempfile
 import zipfile
 
-from publisher import (MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, MEMBER_CHUNK_BYTES, file_sha256,
+from publisher import (MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, MEMBER_CHUNK_BYTES, digest, file_sha256,
                        positive_id, release_notes, release_version)
 from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
 
@@ -128,7 +128,7 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
         archive_hash = file_sha256(archive)
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps({"id": mod_id, "version": version,
-            "archiveSha256": archive_hash, "files": manifest}, indent=2) + "\n")
+            "archiveSha256": archive_hash, "notesSha256": digest(notes_bytes), "files": manifest}, indent=2) + "\n")
         manifest_size = manifest_path.stat().st_size
         if manifest_size > MAX_MANIFEST_BYTES:
             raise ValueError(

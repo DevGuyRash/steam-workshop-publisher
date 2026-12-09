@@ -1,6 +1,7 @@
 """Producer/consumer contract journeys; fake GitHub, no Steam uploads."""
 import contextlib
 import io
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -44,7 +45,10 @@ class ReleaseNotesContract(unittest.TestCase):
                     output = fixture.root / 'built'
                     with contextlib.redirect_stdout(io.StringIO()):
                         package.build(content, 'ExampleMod', '0.1.1', output, notes)
-                    self.assertEqual((output / 'release-notes.txt').read_bytes(), notes.encode('utf-8'))
+                    notes_bytes = notes.encode('utf-8')
+                    self.assertEqual((output / 'release-notes.txt').read_bytes(), notes_bytes)
+                    manifest = json.loads((output / 'manifest.json').read_text())
+                    self.assertEqual(manifest['notesSha256'], hashlib.sha256(notes_bytes).hexdigest())
                     for artifact in output.iterdir():
                         shutil.copyfile(artifact, fixture.assets / artifact.name)
                     fixture.prepare()
