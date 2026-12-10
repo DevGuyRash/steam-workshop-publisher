@@ -494,8 +494,9 @@ def publish_content(content: Path, app_id: str, item_id: str, notes: str, vdf_pa
         username = account_file.read_text(encoding="utf-8").strip()
     # SteamCMD can rewrite its input VDF. Keep that file outside the checked stage
     # and alive until send_to_steam returns or stops its helper.
-    with steamcmd_scratch(vdf_path.parent) as temporary:
-        scratch = Path(temporary)
+    temporary = steamcmd_scratch(vdf_path.parent)
+    scratch = Path(temporary.name)
+    try:
         build = scratch / "upload.vdf"
         if description is None:
             build.write_bytes(vdf_path.read_bytes())
@@ -503,6 +504,14 @@ def publish_content(content: Path, app_id: str, item_id: str, notes: str, vdf_pa
             build.write_text(workshop_vdf(app_id, item_id, content.absolute(), notes, description), encoding="utf-8")
         print("Using a separate SteamCMD login; this may replace another Steam client or game session.", flush=True)
         send_to_steam(build, item_id, steamcmd_dir, username, timeout=timeout, scratch=scratch)
+    finally:
+        # Auxiliary files are no longer needed. Their cleanup must not replace
+        # the upload's confirmation, primary error, or cancellation status.
+        try:
+            temporary.cleanup()
+        except OSError:
+            print(f"Warning: could not remove SteamCMD scratch directory {scratch}. Temporary files may remain.",
+                  file=sys.stderr, flush=True)
 
 
 def upload(stage: Path, steamcmd_dir: Path | None = None, username: str | None = None, *,
