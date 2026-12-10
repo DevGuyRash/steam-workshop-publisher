@@ -14,7 +14,7 @@ import tempfile
 from content_files import check_names, content_name, content_tree, read_regular, regular_stat
 from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, add_backend_arguments,
                        add_description_argument, listing_description, listing_tags, listing_title, positive_id,
-                       positive_timeout, publish_content, read_description, release_notes, workshop_vdf)
+                       positive_timeout, publish_content, read_description, release_notes, workshop_values, workshop_vdf)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -70,15 +70,6 @@ class _FolderStage:
               file=sys.stderr, flush=True)
 
 
-def _workshop_values(lines: list[str]) -> dict[str, list[str]]:
-    values: dict[str, list[str]] = {}
-    for line in lines:
-        key, separator, value = line.partition("=")
-        if separator:
-            values.setdefault(key.strip(), []).append(value)
-    return values
-
-
 def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple[Path, str, str]:
     path = path.expanduser()
     if path.is_symlink() or not path.is_dir():
@@ -90,7 +81,7 @@ def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple
         if metadata.is_symlink() or metadata.stat().st_size > 65536:
             raise ValueError("Invalid Workshop metadata file")
         regular_stat(metadata)
-        ids = _workshop_values(metadata.read_text(encoding="utf-8").splitlines()).get("id", [])
+        ids = workshop_values(metadata.read_text(encoding="utf-8").splitlines()).get("id", [])
         if item_id is None:
             if len(ids) != 1:
                 raise ValueError("Workshop metadata needs one existing id= or an explicit --item-id")
@@ -118,7 +109,7 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
     if not (path / "Contents").is_dir() or not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size > 65536:
         raise ValueError("Creating an item needs a Project Zomboid Workshop folder with Contents and workshop.txt")
     regular_stat(metadata)
-    values = _workshop_values(metadata.read_text(encoding="utf-8").splitlines())
+    values = workshop_values(metadata.read_text(encoding="utf-8").splitlines())
     if values.get("id"):
         raise ValueError(f"workshop.txt already names item {values['id'][0].strip()}; publish to it instead of creating another")
     if len(values.get("title", [])) != 1:
@@ -151,7 +142,7 @@ def record_item_id(metadata: Path, item_id: str) -> bool:
         mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
     # The user can save workshop.txt while Steam is replying. Honor any ID already
     # visible on this read; the later replace is not a compare-and-swap.
-    ids = _workshop_values(lines).get("id", [])
+    ids = workshop_values(lines).get("id", [])
     if ids:
         if len(ids) != 1:
             raise _ItemIDConflict("multiple id= entries; existing metadata left unchanged")
