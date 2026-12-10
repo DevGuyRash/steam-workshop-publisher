@@ -205,6 +205,8 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         count, fingerprint = snapshot(root / "Contents", content)
         preview = stage.path / "preview.png"
         preview_bytes = read_regular(listing["preview"], MAX_PREVIEW_BYTES)
+        if not preview_bytes:
+            raise ValueError("Creating an item needs a nonempty preview.png next to workshop.txt")
         if len(preview_bytes) > MAX_PREVIEW_BYTES:
             raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
         preview.write_bytes(preview_bytes)
