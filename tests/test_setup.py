@@ -8,6 +8,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+CHECK_REPOSITORY = "ExampleOwner/SharedPublisher"
+SESSION_ASSET = "steam-session-" + "1" * 32 + ".age"
 
 
 class CloudSetupCLI(unittest.TestCase):
@@ -51,7 +53,18 @@ elif sys.argv[1:3] == ["variable", "delete"]:
         sys.exit(8)
     deleted.touch()
 elif sys.argv[1:3] == ["release", "view"]:
-    sys.exit(0 if (root / "release").exists() else 1)
+    if sys.argv[3:] == ["steam-session", "--repo", "ExampleOwner/SharedPublisher", "--json", "body,assets,isDraft"]:
+        unavailable = os.environ.get("RELEASE_LOOKUP_FAILURE")
+        metadata = root / "release-metadata.json"
+        if unavailable:
+            print(unavailable, file=sys.stderr)
+            sys.exit(7)
+        if not metadata.exists():
+            print("release not found", file=sys.stderr)
+            sys.exit(1)
+        print(metadata.read_text())
+    else:
+        sys.exit(0 if (root / "release").exists() else 1)
 elif sys.argv[1:3] == ["release", "create"]:
     (root / "release").mkdir()
 elif sys.argv[1:3] == ["release", "upload"]:
@@ -79,6 +92,35 @@ else:
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr, [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
 
+    def write_session_metadata(self, body=None, assets=None, is_draft=False):
+        if body is None:
+            body = json.dumps({"asset": SESSION_ASSET, "note": "synthetic-body-should-not-be-printed"})
+        if assets is None:
+            assets = [{"name": SESSION_ASSET}]
+        metadata = {"body": body, "assets": assets}
+        if is_draft is not None:
+            metadata["isDraft"] = is_draft
+        (self.root / "release-metadata.json").write_text(json.dumps(metadata))
+
+    def check_session(self):
+        metadata = self.root / "release-metadata.json"
+        before = metadata.read_bytes() if metadata.exists() else None
+        output, calls = self.setup("--check", "--repo", CHECK_REPOSITORY, source=False)
+        self.assertEqual(metadata.read_bytes() if metadata.exists() else None, before)
+        self.assertIn("Status only.", output)
+        for marker in ("browser-opened", "stored-secrets.json", "username-variable-deleted", "release", "steamcmd"):
+            self.assertFalse((self.root / marker).exists(), marker)
+        return output.lower(), calls
+
+    def assert_check_only_reads_metadata(self, calls, *, release_lookup):
+        expected = [
+            ["api", f"repos/{CHECK_REPOSITORY}/actions/secrets", "--paginate", "--jq", ".secrets[].name"],
+            ["api", f"repos/{CHECK_REPOSITORY}/actions/variables", "--paginate", "--jq", ".variables[].name"],
+        ]
+        if release_lookup:
+            expected.append(["release", "view", "steam-session", "--repo", CHECK_REPOSITORY, "--json", "body,assets,isDraft"])
+        self.assertEqual(calls, expected)
+
     def test_check_reuses_local_login_and_explains_only_missing_cloud_access(self):
         output, calls = self.setup("--check")
         self.assertIn("Your existing local gh login is working", output)
@@ -87,6 +129,75 @@ else:
         self.assertIn("cloud worker cannot use the login stored on this computer", output)
         self.assertFalse((self.root / "browser-opened").exists())
         self.assertFalse(any(call[:2] in (["auth", "status"], ["secret", "set"]) for call in calls))
+
+    def test_check_reports_unavailable_encrypted_session_release_despite_present_settings(self):
+        self.env["SECRET_NAMES"] = "STEAM_SESSION_KEY\nSTEAM_USERNAME"
+        output, calls = self.check_session()
+        self.assertIn("steam-session release is not available", output)
+        self.assertNotIn("already configured", output)
+        self.assert_check_only_reads_metadata(calls, release_lookup=True)
+
+    def test_check_reports_metadata_prerequisites_without_verifying_authentication(self):
+        self.env["SECRET_NAMES"] = "STEAM_SESSION_KEY\nSTEAM_USERNAME"
+        self.write_session_metadata()
+        output, calls = self.check_session()
+        self.assertIn("prerequisites are present", output)
+        self.assertIn("steam authentication was not verified", output)
+        self.assertNotIn(SESSION_ASSET, output)
+        self.assertNotIn("synthetic-body-should-not-be-printed", output)
+        self.assert_check_only_reads_metadata(calls, release_lookup=True)
+
+    def test_check_reports_incomplete_session_metadata_without_printing_details(self):
+        self.env["SECRET_NAMES"] = "STEAM_SESSION_KEY\nSTEAM_USERNAME"
+        for settings in ({"body": "unrecognized-private-pointer"}, {"assets": []}):
+            with self.subTest(settings=settings):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.write_session_metadata(**settings)
+                output, calls = self.check_session()
+                self.assertIn("incomplete", output)
+                self.assertIn("just login --github", output)
+                self.assertNotIn("unrecognized-private-pointer", output)
+                self.assertNotIn(SESSION_ASSET, output)
+                self.assert_check_only_reads_metadata(calls, release_lookup=True)
+
+    def test_check_distinguishes_unverified_lookup_from_missing_session_release(self):
+        self.env["SECRET_NAMES"] = "STEAM_SESSION_KEY\nSTEAM_USERNAME"
+        metadata = self.root / "release-metadata.json"
+        metadata.write_text("malformed-outer-metadata-must-not-be-printed")
+        for failure in (None, "synthetic-github-outage-details-must-not-be-printed"):
+            with self.subTest(failure=failure):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                if failure is not None:
+                    self.env["RELEASE_LOOKUP_FAILURE"] = failure
+                output, calls = self.check_session()
+                self.assertIn("could not verify", output)
+                self.assertNotIn("steam-session release is not available", output)
+                self.assertNotIn("malformed-outer-metadata-must-not-be-printed", output)
+                if failure is not None:
+                    self.assertNotIn(failure, output)
+                self.assert_check_only_reads_metadata(calls, release_lookup=True)
+
+    def test_check_requires_metadata_for_a_published_non_draft_session_release(self):
+        self.env["SECRET_NAMES"] = "STEAM_SESSION_KEY\nSTEAM_USERNAME"
+        for is_draft, diagnostic in ((True, "draft"), (None, "could not verify"), ("false", "could not verify")):
+            with self.subTest(is_draft=is_draft):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.write_session_metadata(is_draft=is_draft)
+                output, calls = self.check_session()
+                self.assertIn(diagnostic, output)
+                self.assertNotIn("prerequisites are present", output)
+                self.assertNotIn(SESSION_ASSET, output)
+                self.assert_check_only_reads_metadata(calls, release_lookup=True)
+
+    def test_check_skips_release_lookup_when_an_authentication_setting_is_missing(self):
+        self.write_session_metadata()
+        for names in ("STEAM_SESSION_KEY", "STEAM_USERNAME"):
+            with self.subTest(names=names):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.env["SECRET_NAMES"] = names
+                output, calls = self.check_session()
+                self.assertIn("needs a one-time steamcmd sign-in", output)
+                self.assert_check_only_reads_metadata(calls, release_lookup=False)
 
     def test_public_sources_need_no_token_and_existing_steam_setup_is_kept(self):
         self.env.update(PRIVATE="0", SECRET_NAMES="STEAM_SESSION_KEY\nSTEAM_USERNAME")
@@ -125,12 +236,15 @@ else:
 
     def test_legacy_username_check_is_read_only(self):
         self.env.update(PRIVATE="0", SECRET_NAMES="STEAM_SESSION_KEY", VARIABLE_NAMES="STEAM_USERNAME")
+        self.write_session_metadata()
         output, calls = self.setup("--check")
         self.assertIn("migration", output)
+        self.assertIn("STEAM_USERNAME", output)
         self.assertNotIn("SteamCMD sign-in", output)
         self.assertFalse((self.root / "stored-secrets.json").exists())
         self.assertFalse((self.root / "username-variable-deleted").exists())
-        self.assertFalse(any(call[:2] in (["secret", "set"], ["variable", "delete"]) for call in calls))
+        self.assertFalse(any(call[:2] in (["secret", "set"], ["variable", "delete"], ["release", "view"])
+                             for call in calls))
         self.assertFalse(any(call[0] == "api" and call[1].endswith("/variables/STEAM_USERNAME") for call in calls))
 
     def test_failed_username_secret_write_preserves_legacy_variable(self):
