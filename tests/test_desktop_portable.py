@@ -211,6 +211,15 @@ class PortableCommands(unittest.TestCase):
         self.assertIn("no separate login or SteamCMD fallback", result.stdout)
         self.assertNotIn("Published", result.stdout)
 
+    def test_desktop_help_lists_public_commands_only(self):
+        result = self.cli("desktop.py", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        for command in ("probe", "install-runtime", "listing"):
+            self.assertRegex(result.stdout, rf"(?m)^[ \t]+{command}(?:[ \t]|$)")
+        self.assertNotIn("_worker", result.stdout)
+        self.assertNotIn("==SUPPRESS==", result.stdout)
+
     def test_probe_offline_never_fetches_runtime_or_uploads(self):
         result = self.cli("desktop.py", "probe", "--app-id", "440", "--offline", "--runtime-dir", self.root / "empty")
         self.assertNotEqual(result.returncode, 0)

@@ -363,7 +363,9 @@ def worker(request: Path, runtime: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(
+        dest="command", required=True, metavar="{probe,install-runtime,listing}"
+    )
     probe = commands.add_parser("probe", help="Detect a usable existing login without uploading")
     probe.add_argument("--app-id", required=True)
     probe.add_argument("--offline", action="store_true", help="Use only the cached runtime; Steam itself must still be online")
@@ -377,7 +379,8 @@ def main():
     listing.add_argument("--require", action="append", default=[], metavar="ITEM_ID", help="Add a required Workshop item; repeatable")
     listing.add_argument("--unrequire", action="append", default=[], metavar="ITEM_ID", help="Remove a required Workshop item; repeatable")
     listing.add_argument("--offline", action="store_true", help="Use only the cached runtime; Steam itself must still be online")
-    internal = commands.add_parser("_worker", help=argparse.SUPPRESS)
+    # Register the internal command without creating a help entry.
+    internal = commands.add_parser("_worker")
     internal.add_argument("--request", type=Path, required=True)
     for command in (probe, setup, listing, internal):
         command.add_argument("--runtime-dir", type=Path)
