@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import zipfile
 
@@ -96,8 +97,9 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
     # handled commit failures. mkdir reserves it without replacing an existing
     # (even empty) directory, unlike a directory rename on POSIX.
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".package-", dir=output.parent) as temporary:
-        stage = Path(temporary)
+    temporary = tempfile.TemporaryDirectory(prefix=".package-", dir=output.parent)
+    stage = Path(temporary.name)
+    try:
         archive = stage / f"{mod_id}-{version}.zip"
         manifest = {}
         total = 0
@@ -162,6 +164,14 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
             except OSError:
                 pass
             raise
+    finally:
+        # The staging files are auxiliary. Their cleanup must not change the
+        # result of committing the artifacts or hide the original failure.
+        try:
+            temporary.cleanup()
+        except OSError:
+            print(f"Warning: could not remove package staging directory {stage}. Temporary files may remain.",
+                  file=sys.stderr, flush=True)
     archive = output / archive.name
     print(f"Packaged {len(files)} files in {archive}. Attach all three files to GitHub release v{version}.")
 
