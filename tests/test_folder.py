@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -55,6 +56,39 @@ class FolderCLI(unittest.TestCase):
         self.run_cli(self.content, success=False)
         self.run_cli(self.content, "--app-id", "0", "--item-id", "5678", success=False)
         self.run_cli(self.content, "--app-id", "440", "--item-id", "0", success=False)
+
+    def test_plain_content_with_workshop_lookalike_names_includes_the_supplied_root(self):
+        metadata = self.workshop / "workshop.txt"
+        metadata.write_text("An ordinary note about this map pack.\n", encoding="utf-8")
+        manifest = self.workshop / "map-manifest.json"
+        manifest.write_bytes(b'{"layout":"root manifest"}\n')
+        paths = (self.content / "example.lua", manifest, metadata)
+        before = {path: path.read_bytes() for path in paths}
+        fingerprint = hashlib.sha256()
+        for path in paths:
+            name = path.relative_to(self.workshop).as_posix().encode("utf-8")
+            fingerprint.update(name + b"\0" + hashlib.sha256(before[path]).digest())
+
+        output = self.run_cli(self.workshop, "--app-id", "440", "--item-id", "5678",
+                              "--dry-run", "--backend", "desktop", "--offline")
+        self.assertIn("Validated 3 files for Steam app 440, existing Workshop item 5678", output)
+        self.assertIn(f"Content SHA256: {fingerprint.hexdigest()}", output)
+        self.assertNotIn("Published", output)
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
+    def test_explicit_targets_preserve_identifiable_workshop_wrappers_without_a_valid_id(self):
+        metadata = self.workshop / "workshop.txt"
+        sidecar = self.workshop / "not-for-upload.txt"
+        sidecar.write_bytes(b"Outside the Workshop content")
+        for body in (b"title=Existing draft\n", b"id=not-a-decimal-id\n", b""):
+            with self.subTest(body=body):
+                metadata.write_bytes(body)
+                output = self.run_cli(self.workshop, "--app-id", "440", "--item-id", "5678",
+                                      "--dry-run", "--backend", "desktop", "--offline")
+                self.assertIn("Validated 1 files for Steam app 440, existing Workshop item 5678", output)
+                self.assertNotIn("Published", output)
+                self.assertEqual(metadata.read_bytes(), body)
+                self.assertEqual(sidecar.read_bytes(), b"Outside the Workshop content")
 
     def test_explicit_blank_ids_are_invalid_not_workshop_defaults(self):
         sources = (self.workshop / "workshop.txt", self.content / "example.lua")

@@ -18,6 +18,7 @@ from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, 
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
+WORKSHOP_METADATA_FIELDS = {"version", "id", "title", "description", "tags", "visibility"}
 
 
 def cleanup_stage(path: Path) -> None:
@@ -81,14 +82,23 @@ def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple
         if metadata.is_symlink() or metadata.stat().st_size > 65536:
             raise ValueError("Invalid Workshop metadata file")
         regular_stat(metadata)
-        ids = workshop_values(metadata.read_text(encoding="utf-8").splitlines()).get("id", [])
-        if item_id is None:
-            if len(ids) != 1:
-                raise ValueError("Workshop metadata needs one existing id= or an explicit --item-id")
-            item_id = ids[0].strip()
-        if app_id is None:
-            app_id = DEFAULT_APP_ID
-        path /= "Contents"
+        lines = metadata.read_text(encoding="utf-8").splitlines()
+        values = workshop_values(lines)
+        # An explicitly targeted non-Zomboid content folder can have a
+        # workshop.txt note unrelated to packaging. Keep blank or recognizable
+        # listings on the wrapper path, even if the listing ID is invalid.
+        use_workshop_layout = (app_id in {None, DEFAULT_APP_ID} or item_id is None
+                               or not any(line.strip() for line in lines)
+                               or any(key.casefold() in WORKSHOP_METADATA_FIELDS for key in values))
+        if use_workshop_layout:
+            if item_id is None:
+                ids = values.get("id", [])
+                if len(ids) != 1:
+                    raise ValueError("Workshop metadata needs one existing id= or an explicit --item-id")
+                item_id = ids[0].strip()
+            if app_id is None:
+                app_id = DEFAULT_APP_ID
+            path /= "Contents"
     if app_id is None or item_id is None:
         raise ValueError("A plain content folder needs --app-id and --item-id for the existing Workshop item")
     return path, positive_id(app_id, 32, "Steam application"), positive_id(item_id, 64, "Workshop updates")
