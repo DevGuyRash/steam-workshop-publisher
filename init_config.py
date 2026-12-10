@@ -46,7 +46,7 @@ def check_existing(path: Path, configuration: dict[str, str]) -> bool:
     if path.is_symlink():
         raise ValueError("Refusing a configuration symlink")
     try:
-        existing = decode_workshop_configuration(path.read_text(encoding="utf-8"))
+        existing = decode_workshop_configuration(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return False
     except (json.JSONDecodeError, UnicodeError):

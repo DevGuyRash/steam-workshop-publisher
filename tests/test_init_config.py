@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -104,6 +105,32 @@ class InitConfigCLI(unittest.TestCase):
         self.assertIn("already match", result.stdout)
         self.assertEqual(self.config.read_bytes(), before)
 
+    def test_existing_utf8_bom_config_is_checked_without_rewriting(self):
+        settings = {"mod_id": "ExampleMod", "item_id": "1234",
+                    "archive": "ExampleMod-{version}.zip", "app_id": "108600"}
+        original = (json.dumps(settings, indent=2) + "\n").encode("utf-8-sig")
+        self.config.write_bytes(original)
+        self.config.chmod(0o640)
+        os.utime(self.config, (1_600_000_000, 1_600_000_000))
+        before = self.config.stat()
+
+        for item, status in (("1234", 0), ("5678", 1)):
+            with self.subTest(item=item):
+                result = self.init(item)
+                self.assertEqual(list(self.repo.iterdir()), [self.config])
+                self.assertEqual(self.config.read_bytes(), original)
+                after = self.config.stat()
+                self.assertEqual(after.st_ino, before.st_ino)
+                self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+                self.assertEqual(after.st_mode, before.st_mode)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                if status == 0:
+                    self.assertIn("already match", result.stdout)
+                    self.assertFalse(result.stderr)
+                else:
+                    self.assertIn("instead of overwriting", result.stderr)
+                    self.assertFalse(result.stdout)
+
     def test_existing_config_without_an_app_id_matches_the_default_without_rewrite(self):
         settings = {"mod_id": "ExampleMod", "item_id": "1234", "archive": "ExampleMod-{version}.zip"}
         self.config.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
@@ -155,6 +182,7 @@ class InitConfigCLI(unittest.TestCase):
                 result = self.init()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(CONFIG, result.stderr)
+                self.assertIn("Invalid JSON", result.stderr)
                 self.assertIn("review", result.stderr.lower())
                 self.assertEqual(list(self.repo.iterdir()), [self.config])
                 self.assertEqual(self.config.read_bytes(), original)
