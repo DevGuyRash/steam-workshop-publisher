@@ -55,6 +55,7 @@ jobs:
           STEAM_SESSION_KEY: ${{ secrets.STEAM_SESSION_KEY }}
         run: python3 session.py restore --root "$RUNNER_TEMP/steamcmd"
       - name: Update the existing Workshop item
+        id: upload
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,11 +63,35 @@ jobs:
           STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
         run: python3 publisher.py upload --stage "$RUNNER_TEMP/stage" --backend steamcmd --steamcmd-dir "$RUNNER_TEMP/steamcmd" --username "$STEAM_USERNAME"
       - name: Preserve the refreshed session after either upload result
+        id: save
         if: always() && inputs.publish && steps.restore.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           STEAM_SESSION_KEY: ${{ secrets.STEAM_SESSION_KEY }}
         run: python3 session.py save --root "$RUNNER_TEMP/steamcmd"
       - name: Remove temporary publishing state
+        id: clean
         if: always()
         run: python3 session.py clean --root "$RUNNER_TEMP/steamcmd" --stage "$RUNNER_TEMP/stage"
+      - name: Report Workshop upload outcome
+        if: always() && inputs.publish
+        continue-on-error: true
+        env:
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          SAVE_OUTCOME: ${{ steps.save.outcome }}
+          CLEAN_OUTCOME: ${{ steps.clean.outcome }}
+        run: |
+          {
+            echo '### Workshop upload'
+            case "$UPLOAD_OUTCOME" in
+              success) echo 'SteamCMD confirmed the update. Do not retry the upload.' ;;
+              skipped) echo 'The upload step was skipped. No update was submitted by this run.' ;;
+              *) echo 'The upload was not confirmed. Check the existing Workshop item before retrying.' ;;
+            esac
+            case "$SAVE_OUTCOME" in
+              failure|cancelled) echo '- The refreshed Steam session was not saved successfully. Check the session-preservation step.' ;;
+            esac
+            case "$CLEAN_OUTCOME" in
+              failure|cancelled) echo '- Temporary publishing state cleanup did not finish successfully. Check the cleanup step.' ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"

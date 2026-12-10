@@ -100,7 +100,7 @@ Run `just login --github` in your own terminal when Steam expires the session or
 
 Each successful session save creates a uniquely named encrypted asset and updates an active pointer after upload. Previous encrypted assets remain for recovery. The temporary plaintext archive is removed when the command exits. The local key stays at `~/.local/share/steam-workshop-publisher/steamcmd/github-session-key.txt` with mode 600 so failed setup can be retried without losing the key. Keep it private and outside Git.
 
-A workflow can fail after the content upload if saving the refreshed session fails. Check the named step and Workshop update time before retrying. A canceled run or revoked login may require renewed authentication. SteamCMD exit status alone does not establish publication; the tool also requires Steam's success result for the exact existing item.
+A red cloud run does not by itself mean the upload failed. If the run summary says SteamCMD confirmed the update, **do not upload again**: the exact Workshop item was updated, even if saving the refreshed session or cleaning up the runner subsequently failed. Inspect the named failing step instead. If the upload was attempted but not confirmed, or cancellation left no summary, check the upload step and the existing item's update time and change notes before retrying. A skipped upload step did not send an update.
 
 ## Adjust limits or retire a previous runner
 
