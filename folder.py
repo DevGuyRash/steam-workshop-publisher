@@ -20,6 +20,15 @@ from session import LOCAL_ROOT
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
 
 
+def cleanup_stage(path: Path) -> None:
+    """Remove a finished stage without turning a cleanup error into the operation's result."""
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        print(f"Warning: could not remove staging directory {path}: {error}. Temporary files may remain.",
+              file=sys.stderr, flush=True)
+
+
 class _FolderStage:
     """Own checked file inputs until an upload is confirmed or the operator takes over."""
 
@@ -51,7 +60,7 @@ class _FolderStage:
 
     def __exit__(self, *_):
         if not self.retained:
-            shutil.rmtree(self.path)
+            cleanup_stage(self.path)
             return
         caution = ("If Steam received the request, it may still be reading these files." if self.creating
                    else "Steam may still be reading these files.")
