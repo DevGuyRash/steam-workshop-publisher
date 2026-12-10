@@ -453,7 +453,11 @@ def add_description_argument(parser) -> None:
 
 
 def read_description(path: Path | None) -> str | None:
-    return listing_description(path.read_bytes()) if path is not None else None
+    if path is None:
+        return None
+    with path.open("rb") as stream:
+        data = stream.read(MAX_DESCRIPTION_BYTES + 1)
+    return listing_description(data)
 
 
 def add_backend_arguments(parser) -> None:
