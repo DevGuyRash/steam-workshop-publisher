@@ -127,3 +127,32 @@ class DescriptionContract(unittest.TestCase):
         vdf = publisher.workshop_vdf("108600", "1", Path("/c"), "n", "[b]New[/b]")
         self.assertIn('"description" "[b]New[/b]"', vdf)
         self.assertNotIn("description", publisher.workshop_vdf("108600", "1", Path("/c"), "n"))
+
+    def test_read_description_checks_raw_utf8_bytes_before_normalizing_newlines(self):
+        exact = ("é" * 3998 + "\r\nx\n").encode("utf-8")
+        self.assertEqual(len(exact), 8000)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "description.txt"
+            path.write_bytes(exact)
+            self.assertEqual(publisher.read_description(path), "é" * 3998 + "\nx\n")
+            self.assertEqual(path.read_bytes(), exact)
+
+            too_long = exact + b"z"
+            path.write_bytes(too_long)
+            with self.assertRaisesRegex(ValueError, "8000-byte limit"):
+                publisher.read_description(path)
+            self.assertEqual(path.read_bytes(), too_long)
+
+            path.write_bytes(b"fixture\r\n\xff")
+            with self.assertRaises(UnicodeDecodeError):
+                publisher.read_description(path)
+        self.assertIsNone(publisher.read_description(None))
+
+    def test_read_description_uses_one_bounded_binary_read(self):
+        stream = io.BytesIO("Fixture café\r\n".encode("utf-8"))
+        with patch.object(Path, "open", return_value=stream), \
+             patch.object(stream, "read", wraps=stream.read) as read:
+            text = publisher.read_description(Path("fixture-description.txt"))
+        self.assertEqual(text, "Fixture café\n")
+        read.assert_called_once_with(publisher.MAX_DESCRIPTION_BYTES + 1)
+        self.assertTrue(stream.closed)
