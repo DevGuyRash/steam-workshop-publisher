@@ -2,11 +2,12 @@
 
 import argparse
 import json
+import re
 import subprocess
 import webbrowser
 
 from publisher import validate_source
-from session import LOCAL_ROOT, login, publisher_repository, remove_legacy_username, steam_username, store_steam_username
+from session import LOCAL_ROOT, STATE_TAG, login, publisher_repository, remove_legacy_username, steam_username, store_steam_username
 
 
 def gh(*arguments: str) -> str:
@@ -34,12 +35,47 @@ def inspect_setup(repository: str, sources: list[str]) -> tuple[list[str], set[s
     return private, secrets, variables
 
 
+def inspect_steam_metadata(repository: str) -> str:
+    unknown = "Could not verify the encrypted Steam session release metadata. Check GitHub access and try again."
+    try:
+        release = json.loads(gh("release", "view", STATE_TAG, "--repo", repository, "--json", "body,assets,isDraft"))
+    except subprocess.CalledProcessError as error:
+        if (error.stderr or "").strip() == "release not found":
+            return ("The steam-session release is not available to this gh login. Check repository access; "
+                    "if the release is missing, renew the encrypted session with just login --github.")
+        return unknown
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return unknown
+    if not isinstance(release, dict) or not isinstance(release.get("isDraft"), bool):
+        return unknown
+    if release["isDraft"]:
+        return "Encrypted Steam session metadata is incomplete: the steam-session release is a draft, not published."
+    body, assets = release.get("body"), release.get("assets")
+    if not isinstance(body, str) or not isinstance(assets, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in assets
+    ):
+        return unknown
+
+    try:
+        pointer = json.loads(body)
+    except (ValueError, RecursionError):
+        pointer = None
+    asset = pointer.get("asset") if isinstance(pointer, dict) else None
+    renewal = " Renew the encrypted Steam session with just login --github."
+    if not isinstance(asset, str) or not re.fullmatch(r"steam-session-[a-f0-9]{32}\.age", asset):
+        return "Encrypted Steam session metadata is incomplete: no valid asset pointer." + renewal
+    if not any(item["name"] == asset for item in assets):
+        return "Encrypted Steam session metadata is incomplete: the referenced asset is not listed." + renewal
+    return "Cloud Steam prerequisites are present: credential names and matching encrypted session metadata."
+
+
 def setup(repository: str, sources: list[str], check: bool) -> None:
     private, secrets, variables = inspect_setup(repository, sources)
     source_missing = bool(private) and "SOURCE_RELEASES_TOKEN" not in secrets
     legacy_username = "STEAM_USERNAME" in variables
     username_secret = "STEAM_USERNAME" in secrets
-    steam_ready = "STEAM_SESSION_KEY" in secrets and (username_secret or legacy_username)
+    session_key = "STEAM_SESSION_KEY" in secrets
+    reuse_steam_settings = session_key and (username_secret or legacy_username)
     print("Your existing local gh login is working. Local publishing reuses it; no extra GitHub token is needed locally.")
     print(f"This command configures publishing on GitHub's separate cloud worker in {repository}.")
     if private:
@@ -53,10 +89,19 @@ def setup(repository: str, sources: list[str], check: bool) -> None:
             print("Cloud source access is already configured; keeping the existing SOURCE_RELEASES_TOKEN.")
     else:
         print("Selected sources are public or none were requested. No extra source access token is needed.")
-    print("Cloud Steam authentication is already configured." if steam_ready else "Cloud Steam authentication needs a one-time SteamCMD sign-in.")
+    if check and session_key and username_secret:
+        print("Cloud Steam credential names are present.")
+        print(inspect_steam_metadata(repository))
+    elif check and reuse_steam_settings:
+        print("Cloud Steam settings are incomplete: the workflow requires STEAM_USERNAME as a masked secret.")
+    elif reuse_steam_settings:
+        print("Existing Cloud Steam settings will be kept; they do not verify a usable session.")
+    else:
+        print("Cloud Steam authentication needs a one-time SteamCMD sign-in.")
     if legacy_username:
         print("The older Steam account variable needs migration to a masked Actions secret. No new Steam sign-in is needed for that change.")
     if check:
+        print("Steam authentication was not verified.")
         print("Status only. No browser opened, credentials requested, or settings changed.")
         return
     if source_missing:
@@ -72,10 +117,10 @@ def setup(repository: str, sources: list[str], check: bool) -> None:
             username = steam_username(gh("api", f"repos/{repository}/actions/variables/STEAM_USERNAME", "--jq", ".value"))
             store_steam_username(repository, username)
         print("Steam account storage now uses a masked Actions secret; the old variable was removed.")
-    if not steam_ready:
+    if not reuse_steam_settings:
         login(LOCAL_ROOT, repository, github=True)
     else:
-        print("Keeping the existing Steam session. To renew it, run just login --github.")
+        print("Keeping the existing Steam session settings. To renew it, run just login --github.")
     print("Cloud setup complete. Validate a source release with just github <owner/repository> <tag>.")
 
 
