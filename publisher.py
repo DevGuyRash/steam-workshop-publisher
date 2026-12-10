@@ -42,6 +42,16 @@ class Mod:
     app_id: str = DEFAULT_APP_ID
 
 
+def workshop_values(lines: list[str]) -> dict[str, list[str]]:
+    """Parse workshop.txt fields without discarding duplicate entries."""
+    values: dict[str, list[str]] = {}
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator:
+            values.setdefault(key.strip(), []).append(value)
+    return values
+
+
 def positive_id(value: str, bits: int, label: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value) or int(value) >= 2**bits:
         raise ValueError(f"{label} requires a positive decimal ID")

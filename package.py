@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 
 from publisher import (MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, MEMBER_CHUNK_BYTES, digest, file_sha256,
-                       positive_id, release_notes, release_version)
+                       positive_id, release_notes, release_version, workshop_values)
 from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
 
 
@@ -23,11 +23,10 @@ def has_workshop_item(metadata: Path) -> bool:
     if len(data) > limit:
         return False
     try:
-        ids = [line.partition("=")[2].strip() for line in data.decode("utf-8").splitlines()
-               if line.startswith("id=")]
+        ids = workshop_values(data.decode("utf-8").splitlines()).get("id", [])
         if len(ids) != 1:
             return False
-        positive_id(ids[0], 64, "Workshop updates")
+        positive_id(ids[0].strip(), 64, "Workshop updates")
     except ValueError:
         return False
     return True

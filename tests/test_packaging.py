@@ -53,6 +53,39 @@ class PackageMetadata(unittest.TestCase):
                 self.assertEqual(archive.namelist(), [member])
                 self.assertEqual(archive.read(member), sources[payload])
 
+    def test_package_rejects_workshop_wrapper_recognized_by_offline_preview(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wrapper = root / "Workshop" / "ExampleMod"
+            content = wrapper / "Contents"
+            member = "mods/ExampleMod/42/mod.info"
+            payload = content / member
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(b"id=ExampleMod\n")
+            metadata = wrapper / "workshop.txt"
+            metadata.write_bytes(b"version=1\n id = 1234567890\ntitle=Example Mod\nvisibility=public\n")
+            sources = {p: p.read_bytes() for p in (payload, metadata)}
+
+            preview = subprocess.run(
+                [sys.executable, str(ROOT / "folder.py"), str(wrapper), "--dry-run", "--offline"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+            self.assertIn("existing Workshop item 1234567890", preview.stdout)
+
+            release = root / "release"
+            result = self.run_package(content, release)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with zipfile.ZipFile(release / "ExampleMod-0.1.1.zip") as archive:
+                self.assertEqual(archive.namelist(), ["Contents/" + member])
+                self.assertEqual(archive.read("Contents/" + member), sources[payload])
+
+            rejected = root / "unused-parent" / "release"
+            result = self.run_package(wrapper, rejected)
+            self.assertEqual({p: p.read_bytes() for p in sources}, sources)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("Contents subdirectory", result.stderr)
+            self.assertFalse(rejected.parent.exists())
+
     def test_workshop_lookalikes_keep_their_generic_payload(self):
         valid = b"version=1\nid=1234567890\n"
         cases = (
@@ -62,6 +95,7 @@ class PackageMetadata(unittest.TestCase):
             ("Contents/data.txt", "workshop.txt", b"An ordinary note about the workshop."),
             ("Contents/data.txt", "workshop.txt", b"version=1\nid=0\n"),
             ("Contents/data.txt", "workshop.txt", b"id=1\nid=2\n"),
+            ("Contents/data.txt", "workshop.txt", b"id=1\n\tid = 2\n"),
             ("Contents/data.txt", "workshop.txt", valid + b"\xff"),
             ("Contents/data.txt", "workshop.txt", valid + b"x" * 65_536),
             ("contents/data.txt", "workshop.txt", valid),
