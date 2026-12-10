@@ -3,6 +3,7 @@ import json
 import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -202,6 +203,47 @@ print('Success. Published item 1234.')
         preview = self.workshop / "preview.png"
         preview.write_bytes(b"\x89PNG original preview")
         return metadata, preview
+
+    def test_confirmed_update_and_create_stay_successful_when_snapshot_cleanup_fails(self):
+        for create, item_id in ((False, "1234"), (True, "4242424242424")):
+            with self.subTest(create=create):
+                if create:
+                    self.prepare_new_item()
+                metadata = self.workshop / "workshop.txt"
+                output, diagnostics = io.StringIO(), io.StringIO()
+                args = ["folder.py", str(self.workshop), "--publish", "--backend", "desktop", "--offline"]
+                if create:
+                    args.append("--create")
+                original_rmtree = shutil.rmtree
+
+                def partial_cleanup(path, *args, **kwargs):
+                    # Only the submitted stage fails; everything else cleans up normally.
+                    if backend.called and Path(path) == backend.call_args.kwargs["content"].parent:
+                        (Path(path) / "Contents" / "example.lua").unlink()
+                        raise PermissionError("fixture snapshot entry is locked")
+                    return original_rmtree(path, *args, **kwargs)
+
+                with patch.object(desktop, "run", return_value={"ok": True, "uploaded": True, "item_id": item_id}) as backend, \
+                     patch.object(shutil, "rmtree", side_effect=partial_cleanup), patch.object(sys, "argv", args), \
+                     redirect_stdout(output), redirect_stderr(diagnostics):
+                    folder.main()  # A confirmed operation must not tell a caller to try publishing again.
+
+                backend.assert_called_once()
+                content = backend.call_args.kwargs["content"]
+                self.assertTrue(content.parent.is_dir())
+                self.assertFalse((content / "example.lua").exists())
+                self.assertEqual((self.content / "example.lua").read_bytes(), b"return 42\n")
+                self.assertEqual([line for line in metadata.read_text().splitlines() if line.startswith("id=")],
+                                 [f"id={item_id}"])
+                confirmation = (f"Created Workshop item {item_id} and published its content" if create else
+                                f"Published content to existing Workshop item {item_id}")
+                self.assertIn(confirmation, output.getvalue())
+                warning = diagnostics.getvalue()
+                self.assertIn("warning", warning.lower())
+                self.assertIn(str(content.parent), warning)
+                self.assertIn("fixture snapshot entry is locked", warning)
+                self.assertNotIn("may still be reading", warning)
+                self.assertNotIn("check the workshop item and upload status", warning.lower())
 
     def create_with_editor_save(self, item_id, edited):
         metadata, _ = self.prepare_new_item()

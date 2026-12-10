@@ -2,14 +2,13 @@
 
 import argparse
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 
 from publisher import add_backend_arguments, add_description_argument, read_description, upload
 from content_files import regular_stat
-from folder import UPLOAD_ROOT
+from folder import UPLOAD_ROOT, cleanup_stage
 from session import LOCAL_ROOT
 
 
@@ -66,7 +65,7 @@ def main() -> None:
                   "Steam may still be reading these files. Check the Workshop item and upload status "
                   "before retrying or removing this directory.", file=sys.stderr, flush=True)
         else:
-            shutil.rmtree(work)
+            cleanup_stage(work)
 
 
 if __name__ == "__main__":

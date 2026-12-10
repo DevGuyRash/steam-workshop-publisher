@@ -1,6 +1,7 @@
 """Checked release journeys with fixture GitHub data and no real Steam upload."""
 
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import io
 import json
 import os
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import desktop
 import local as release
+import publisher
 import test_publisher
 
 
@@ -115,6 +117,55 @@ class LocalRelease(unittest.TestCase):
         self.assertEqual(len(observed), 1)
         self.assertFalse(observed[0].parent.exists())
         self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def deny_snapshot_removal(self):
+        original = os.rmdir
+        def rmdir(path, *args, **kwargs):
+            if Path(path).parent == self.uploads:
+                raise PermissionError(errno.EACCES, "fixture cleanup denied", path)
+            return original(path, *args, **kwargs)
+        return patch.object(os, "rmdir", side_effect=rmdir)
+
+    def assert_cleanup_warning(self, diagnostics, work):
+        self.assertIn("warning", diagnostics.lower())
+        self.assertIn(str(work), diagnostics)
+        self.assertIn("fixture cleanup denied", diagnostics)
+        self.assertNotIn("Steam may still be reading", diagnostics)
+
+    def test_cleanup_denial_after_confirmed_release_is_only_a_warning(self):
+        # Run the fixture gh via Python rather than relying on a POSIX shebang.
+        # Run prepare in-process so the same fixture serves both release checks.
+        native_run = subprocess.run
+        def fixture_run(command, **kwargs):
+            if command[0] == "gh":
+                return native_run([sys.executable, self.fixture.bin / "gh", *command[1:]], **kwargs)
+            self.assertEqual(command[2], "prepare")
+            with patch.object(sys, "argv", command[1:]):
+                publisher.main()
+            return subprocess.CompletedProcess(command, 0)
+
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with self.deny_snapshot_removal(), patch.object(subprocess, "run", side_effect=fixture_run), \
+             patch.object(desktop, "run") as backend, redirect_stdout(output), redirect_stderr(diagnostics):
+            self.invoke(publish=True)
+        backend.assert_called_once()
+        work = backend.call_args.kwargs["content"].parent.parent
+        self.assertEqual(list(self.uploads.iterdir()), [work])
+        self.assertIn("Published v0.1.1 to existing Workshop item 1234567890", output.getvalue())
+        self.assert_cleanup_warning(diagnostics.getvalue(), work)
+
+    def test_cleanup_denial_does_not_replace_prepare_signal_or_its_diagnostic(self):
+        error = subprocess.CalledProcessError(-signal.SIGTERM, ["publisher.py", "prepare"])
+        diagnostics = io.StringIO()
+        with self.deny_snapshot_removal(), patch.object(subprocess, "run", side_effect=error), \
+             patch.object(release, "upload") as backend, redirect_stderr(diagnostics), \
+             self.assertRaises(SystemExit) as stopped:
+            self.invoke(publish=True)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        backend.assert_not_called()
+        self.assertIn(f"release preparation was terminated by signal {signal.SIGTERM}", diagnostics.getvalue())
+        work, = self.uploads.iterdir()
+        self.assert_cleanup_warning(diagnostics.getvalue(), work)
 
     def assert_release_staging_failed(self, *, publish):
         output, diagnostics = io.StringIO(), io.StringIO()
