@@ -100,8 +100,8 @@ API uint64_t SteamAPI_ISteamUGC_SubmitItemUpdate(void *self,uint64_t handle,cons
     if (record != NULL) {
         FILE *out = fopen(record, "w");
         if (out != NULL) {
-            fprintf(out, "created=%d\ntype=%d\napp=%u\nitem=%llu\ntitle=%s\ntags=%s\nvisibility=%d\npreview=%s\ncontent=%s\ndescription=%s\n",
-                    created, created_type, app, (unsigned long long)item, title, tags, visibility, preview, content, description);
+            fprintf(out, "submits=%d\ncreated=%d\ntype=%d\napp=%u\nitem=%llu\ntitle=%s\ntags=%s\nvisibility=%d\npreview=%s\ncontent=%s\ndescription=%s\n",
+                    submits, created, created_type, app, (unsigned long long)item, title, tags, visibility, preview, content, description);
             fclose(out);
         }
     } return mode==5 ? 0 : UINT64_C(9876543212346);

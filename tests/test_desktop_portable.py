@@ -628,6 +628,89 @@ runpy.run_path(program, run_name="__main__")
             self.assertEqual(refused.returncode, 1)
             self.assertIn("at most 1 MB", refused.stderr)
 
+    def test_listing_cli_interrupt_after_helper_wait_names_item_before_retry(self):
+        # Signal only this isolated CLI after its real helper exits and its receipt is visible.
+        driver = """
+import runpy, signal, subprocess, sys
+from pathlib import Path
+receipt, program, *args = sys.argv[1:]
+receipt = Path(receipt)
+class InterruptAfterWait(subprocess.Popen):
+    spawned = False
+
+    def __init__(self, command, *args, **kwargs):
+        assert "_worker" in command and not type(self).spawned
+        type(self).spawned = True
+        self.log = kwargs["stdout"]
+        super().__init__(command, *args, **kwargs)
+
+    def wait(self, *args, **kwargs):
+        status = super().wait(*args, **kwargs)
+        if not receipt.exists():
+            position = self.log.tell()
+            self.log.seek(0)
+            receipt.write_bytes(self.log.read())
+            self.log.seek(position)
+            signal.raise_signal(signal.SIGINT)
+        return status
+
+subprocess.Popen = InterruptAfterWait
+sys.argv = [program, *args]
+runpy.run_path(program, run_name="__main__")
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            args = [str(root / "desktop.py"), "listing", "--app-id", "440", "--item-id", "1234",
+                    "--offline", "--runtime-dir", str(cache), "--title", "synthetic title canary",
+                    "--require", "11"]
+            for mode, confirmed, closed_stderr in (("0", True, False), ("15", False, False), ("0", True, True)):
+                with self.subTest(confirmed=confirmed, closed_stderr=closed_stderr):
+                    suffix = f"{mode}-{closed_stderr}"
+                    receipt, record = root / f"receipt-{suffix}", root / f"submit-{suffix}"
+                    env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                           "WORKSHOP_TEST_MODE": mode, "WORKSHOP_TEST_APP_ID": "440",
+                           "WORKSHOP_TEST_RECORD": str(record)}
+                    stderr = subprocess.PIPE
+                    if closed_stderr:
+                        # A broken descriptor also exercises CPython's final stream flush.
+                        read_end, stderr = os.pipe()
+                        os.close(read_end)
+                    try:
+                        result = subprocess.run([sys.executable, "-c", driver, str(receipt), *args],
+                                                cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr,
+                                                text=True, timeout=15)
+                    finally:
+                        if closed_stderr:
+                            os.close(stderr)
+                    messages = [line.removeprefix(desktop.RESULT_PREFIX)
+                                for line in receipt.read_text(encoding="utf-8").splitlines()
+                                if line.startswith(desktop.RESULT_PREFIX)]
+                    self.assertEqual(len(messages), 1, messages)
+                    reported = json.loads(messages[0])
+                    self.assertIs(reported["ok"], confirmed)
+                    if confirmed:
+                        self.assertEqual(reported["require"], ["11"])
+                    else:
+                        self.assertEqual(reported["confirmed_changes"], 1)
+                    submitted = dict(
+                        line.split("=", 1) for line in record.read_text(encoding="utf-8").splitlines()
+                    )
+                    self.assertEqual((submitted["item"], submitted["submits"]), ("1234", "1"))
+                    self.assertEqual(result.returncode, 130, result.stdout + (result.stderr or ""))
+                    self.assertEqual(result.stdout, "")
+                    if closed_stderr:
+                        continue
+                    self.assertIn("Workshop item 1234", result.stderr)
+                    self.assertIn("Check the item in Steam before retrying.", result.stderr)
+                    complete = "Steam confirmed all requested listing changes."
+                    if confirmed:
+                        self.assertIn(complete, result.stderr)
+                    else:
+                        self.assertIn("Steam may have applied some or all of the listing changes.", result.stderr)
+                        self.assertNotIn(complete, result.stderr)
+                    self.assertNotIn("synthetic title canary", result.stdout + result.stderr)
+
     def test_listing_cli_rejects_empty_preview_without_submission(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
