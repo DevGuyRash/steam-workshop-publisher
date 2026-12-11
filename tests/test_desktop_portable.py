@@ -633,8 +633,14 @@ runpy.run_path(program, run_name="__main__")
         driver = """
 import runpy, signal, subprocess, sys
 from pathlib import Path
-receipt, program, *args = sys.argv[1:]
+receipt, stream, program, *args = sys.argv[1:]
 receipt = Path(receipt)
+original_stderr = sys.stderr
+
+class WriteOnlyStderr:
+    def write(self, message):
+        return original_stderr.write(message)
+
 class InterruptAfterWait(subprocess.Popen):
     spawned = False
 
@@ -651,12 +657,17 @@ class InterruptAfterWait(subprocess.Popen):
             self.log.seek(0)
             receipt.write_bytes(self.log.read())
             self.log.seek(position)
+            if stream == "write-only":
+                sys.stderr = WriteOnlyStderr()
             signal.raise_signal(signal.SIGINT)
         return status
 
 subprocess.Popen = InterruptAfterWait
 sys.argv = [program, *args]
-runpy.run_path(program, run_name="__main__")
+try:
+    runpy.run_path(program, run_name="__main__")
+finally:
+    sys.stderr = original_stderr
 """
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -664,9 +675,12 @@ runpy.run_path(program, run_name="__main__")
             args = [str(root / "desktop.py"), "listing", "--app-id", "440", "--item-id", "1234",
                     "--offline", "--runtime-dir", str(cache), "--title", "synthetic title canary",
                     "--require", "11"]
-            for mode, confirmed, closed_stderr in (("0", True, False), ("15", False, False), ("0", True, True)):
-                with self.subTest(confirmed=confirmed, closed_stderr=closed_stderr):
-                    suffix = f"{mode}-{closed_stderr}"
+            cases = (("0", True, "normal"), ("15", False, "normal"),
+                     ("0", True, "closed"), ("0", True, "write-only"))
+            for mode, confirmed, stream in cases:
+                with self.subTest(confirmed=confirmed, stderr=stream):
+                    closed_stderr = stream == "closed"
+                    suffix = f"{mode}-{stream}"
                     receipt, record = root / f"receipt-{suffix}", root / f"submit-{suffix}"
                     env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
                            "WORKSHOP_TEST_MODE": mode, "WORKSHOP_TEST_APP_ID": "440",
@@ -677,7 +691,7 @@ runpy.run_path(program, run_name="__main__")
                         read_end, stderr = os.pipe()
                         os.close(read_end)
                     try:
-                        result = subprocess.run([sys.executable, "-c", driver, str(receipt), *args],
+                        result = subprocess.run([sys.executable, "-c", driver, str(receipt), stream, *args],
                                                 cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr,
                                                 text=True, timeout=15)
                     finally:

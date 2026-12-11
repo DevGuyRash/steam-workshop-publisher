@@ -240,7 +240,9 @@ def report_listing_cancellation(log, returncode, *, app_id, item_id, listing, re
             descriptor = stderr.fileno()
         except (AttributeError, OSError, ValueError):
             stderr.write(message)
-            stderr.flush()
+            flush = getattr(stderr, "flush", None)
+            if callable(flush):
+                flush()
         else:
             # A failed buffered write could be retried on exit and replace the signal status.
             os.write(descriptor, message.encode(getattr(stderr, "encoding", None) or "ascii", errors="replace"))
