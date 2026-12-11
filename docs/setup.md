@@ -104,7 +104,7 @@ A red cloud run does not by itself mean the upload failed. If the run summary sa
 
 ## Adjust limits or retire a previous runner
 
-The default size limit is 1 GiB for both the expanded content and the release ZIP, with at most 10,000 content files. The packager checks the ZIP after compression, before creating the final release assets. If a ZIP exceeds the limit, reduce the package size or use the same higher `WORKSHOP_MAX_BYTES` in the local packaging environment and the release validator (a repository variable for the cloud workflow). Give the worker enough memory for the largest file and archive. Game and Steam limits still apply.
+The default size limit is 1 GiB for both the expanded content and the release ZIP, with at most 10,000 content files. The packager checks the ZIP after compression, before creating the final release assets. If a ZIP exceeds the limit, reduce the package size or use the same higher `WORKSHOP_MAX_BYTES` in the local packaging environment and the release validator (a repository variable for the cloud workflow). Allow enough scratch disk for the staged archive and release files. With higher limits, packaging may also temporarily store a single uncompressed file to choose the correct ZIP header. Game and Steam limits still apply.
 
 The generated manifest has a separate 2 MiB limit. Increasing `WORKSHOP_MAX_BYTES` does not change it. If the manifest is too large, select fewer files or shorter relative paths.
 

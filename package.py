@@ -39,17 +39,35 @@ def can_stream_member(limit: int) -> bool:
     return type(zip64_limit) is int and zip64_limit >= 64 and 0 <= limit <= (zip64_limit + 1) // 2
 
 
-def write_streamed_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, path: Path, limit: int) -> tuple[int, str]:
+def copy_member(source, target, limit: int) -> tuple[int, str]:
     size = 0
     member_hash = hashlib.sha256()
-    with open_regular(path) as source, archive.open(member, "w") as target:
-        while chunk := source.read(min(MEMBER_CHUNK_BYTES, limit - size + 1)):
-            size += len(chunk)
-            if size > limit:
-                raise ValueError("Content grew beyond the package size limit")
-            target.write(chunk)
-            member_hash.update(chunk)
+    while chunk := source.read(min(MEMBER_CHUNK_BYTES, limit - size + 1)):
+        size += len(chunk)
+        if size > limit:
+            raise ValueError("Content grew beyond the package size limit")
+        target.write(chunk)
+        member_hash.update(chunk)
     return size, member_hash.hexdigest()
+
+
+def write_streamed_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, path: Path, limit: int) -> tuple[int, str]:
+    with open_regular(path) as source, archive.open(member, "w") as target:
+        return copy_member(source, target, limit)
+
+
+def write_spooled_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, path: Path,
+                         limit: int, stage: Path) -> tuple[int, str]:
+    # zipfile chooses the local header before writing. Capture the checked
+    # source once so it makes writestr's decision from the actual byte count.
+    with tempfile.TemporaryFile(dir=stage) as spool:
+        with open_regular(path) as source:
+            size, member_digest = copy_member(source, spool, limit)
+        member.file_size = size
+        spool.seek(0)
+        with archive.open(member, "w") as target:
+            shutil.copyfileobj(spool, target, length=MEMBER_CHUNK_BYTES)
+    return size, member_digest
 
 
 def build(content: Path, mod_id: str, version: str, output: Path, notes: str) -> None:
@@ -111,13 +129,7 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str) ->
                 if can_stream_member(limit):
                     size, member_digest = write_streamed_member(package, member, path, limit)
                 else:
-                    data = read_regular(path, limit)
-                    size = len(data)
-                    if size > limit:
-                        raise ValueError("Content grew beyond the package size limit")
-                    package.writestr(member, data)
-                    member_digest = hashlib.sha256(data).hexdigest()
-                    del data
+                    size, member_digest = write_spooled_member(package, member, path, limit, stage)
                 total += size
                 manifest[name] = member_digest
         archive_size = archive.stat().st_size
