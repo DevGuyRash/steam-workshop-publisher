@@ -87,6 +87,53 @@ class PackageMetadata(unittest.TestCase):
             self.assertIn("Contents subdirectory", result.stderr)
             self.assertFalse(rejected.parent.exists())
 
+    def test_new_workshop_wrapper_is_not_packaged_as_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wrapper = root / "Workshop"
+            content = wrapper / "Contents"
+            relative = "mods/ExampleMod/42/mod.info"
+            payload = content / relative
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(b"id=ExampleMod\n")
+            metadata = wrapper / "workshop.txt"
+            metadata.write_text("version=1\ntitle=Example Mod\ndescription=A sample mod\nvisibility=private\n",
+                                encoding="utf-8")
+            preview = wrapper / "preview.png"
+            preview.write_bytes(bytes.fromhex(
+                "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+                "0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082"
+            ))
+            originals = {path: path.read_bytes() for path in (payload, metadata, preview)}
+
+            preview_result = subprocess.run(
+                [sys.executable, str(ROOT / "folder.py"), str(wrapper), "--create", "--dry-run", "--offline", "--backend", "desktop"],
+                env={**os.environ, "TMPDIR": str(root), "TEMP": str(root), "TMP": str(root)},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(preview_result.returncode, 0, preview_result.stdout + preview_result.stderr)
+            self.assertIn('new Workshop item "Example Mod"', preview_result.stdout)
+
+            output = root / "unused-parent" / "release"
+            refused = self.run_package(wrapper, output)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertEqual(refused.stdout, "")
+            self.assertIn("Contents subdirectory", refused.stderr)
+            self.assertFalse(output.parent.exists())
+            self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+            correct = self.run_package(content, output)
+            self.assertEqual(correct.returncode, 0, correct.stdout + correct.stderr)
+            with zipfile.ZipFile(output / "ExampleMod-0.1.1.zip") as archive:
+                self.assertEqual(archive.namelist(), ["Contents/" + relative])
+                self.assertEqual(archive.read("Contents/" + relative), originals[payload])
+
+            # A same-named ordinary note and a real preview are not a listing.
+            metadata.write_text("Notes about the workshop.", encoding="utf-8")
+            generic = root / "generic"
+            lookalike = self.run_package(wrapper, generic)
+            self.assertEqual(lookalike.returncode, 0, lookalike.stdout + lookalike.stderr)
+
     def test_workshop_root_with_bom_prefixed_id_is_not_packaged_as_plain_content(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
