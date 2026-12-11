@@ -53,6 +53,8 @@ The workflow input selects the source repository. Configuration cannot redirect 
 
 The output directory must be outside the selected content tree so later releases cannot include previous archives and manifests. If you run `package.py` from inside the content directory, use a new sibling destination, for example `python3 /path/to/package.py . ExampleMod 1.2.3 --out ../releases/ExampleMod-1.2.3`. Otherwise the default output would be inside the content and the command stops before writing anything. If an older version already wrote releases inside your content, move those generated release directories outside it before repackaging.
 
+On `Ctrl-C`, `SIGTERM`, or `SIGHUP` (where supported and not ignored), packaging stops at a safe point between I/O buffers or build steps and exits with `128 + signal`. It tries to remove incomplete files it still owns and keeps an already complete package. If output remains after a force kill or filesystem interference, inspect it or retry with a fresh `--out`; the command never automatically deletes an earlier output.
+
 The ZIP contains `Contents/<relative content path>`. The manifest records the mod ID, stable version, and SHA256 digests of the ZIP, its members, and the exact bytes of `release-notes.txt` (before any line-ending normalization). This catches a notes file accidentally attached from a different package. To change the notes, pass `--notes-file` when packaging, then attach the three matching files. Source repositories with an existing build can produce the same format directly.
 
 ```json
