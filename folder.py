@@ -124,9 +124,11 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
         raise ValueError(f"workshop.txt already names item {values['id'][0].strip()}; publish to it instead of creating another")
     if len(values.get("title", [])) != 1:
         raise ValueError("workshop.txt needs exactly one title= line")
-    visibility = (values.get("visibility") or [""])[0].strip().lower()
-    if visibility not in VISIBILITY_NAMES:
+    visibilities = {VISIBILITY_NAMES.get(value.strip().lower()) for value in values.get("visibility", [])}
+    if not visibilities or None in visibilities:
         raise ValueError("workshop.txt needs visibility=public, friendsOnly, private or unlisted")
+    if len(visibilities) > 1:
+        raise ValueError("workshop.txt has conflicting visibility= entries; choose one visibility")
     preview = path / "preview.png"
     if preview.is_symlink() or not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
         raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
@@ -136,7 +138,7 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
         "title": listing_title(values["title"][0]),
         "description": listing_description("\n".join(values.get("description", [])).encode("utf-8")),
         "tags": listing_tags(tags),
-        "visibility": VISIBILITY_NAMES[visibility],
+        "visibility": visibilities.pop(),
         "preview": preview,
     }
 
