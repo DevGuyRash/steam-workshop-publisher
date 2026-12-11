@@ -76,6 +76,52 @@ class FolderCLI(unittest.TestCase):
         self.assertNotIn("Published", output)
         self.assertEqual({path: path.read_bytes() for path in paths}, before)
 
+    def test_snapshot_copies_and_fingerprints_exact_limit_content_in_bounded_reads(self):
+        chunk = publisher.MEMBER_CHUNK_BYTES
+        files = {"example.lua": b"return 42\n", "maps/region.bin": b"a" * chunk + b"b" * chunk + b"c",
+                 "z-empty.txt": b""}
+        for name, data in files.items():
+            path = self.content / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        limit = sum(map(len, files.values()))
+        destination = self.root / "snapshot"
+        requested = []
+        fdopen = os.fdopen
+
+        def observe_reads(*args, **kwargs):
+            stream = fdopen(*args, **kwargs)
+            real_read = stream.read
+
+            def read(size=-1):
+                requested.append(size)
+                self.assertGreater(size, 0)
+                self.assertLessEqual(size, chunk, "source reads must fit one chunk")
+                return real_read(size)
+
+            stream.read = read
+            return stream
+
+        with patch.object(folder, "MAX_BYTES", limit), patch.object(os, "fdopen", side_effect=observe_reads):
+            count, fingerprint = folder.snapshot(self.content, destination)
+        self.assertTrue(requested, "expected source reads")
+        self.assertEqual(count, len(files))
+        expected = hashlib.sha256()
+        for name, data in sorted(files.items()):
+            self.assertEqual((destination / name).read_bytes(), data)
+            expected.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+        self.assertEqual(fingerprint, expected.hexdigest())
+
+    def test_one_byte_over_combined_limit_stops_before_handoff_and_cleans_snapshot(self):
+        (self.content / "extra.bin").write_bytes(b"x")
+        with patch.object(folder, "MAX_BYTES", len(b"return 42\n")), patch.object(folder, "publish_content") as backend:
+            with self.assertRaisesRegex(ValueError, "Content exceeds WORKSHOP_MAX_BYTES"):
+                folder.publish_folder(self.workshop, None, None, self.root / "steamcmd",
+                                      None, "", True, backend="desktop")
+        backend.assert_not_called()
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        self.assertEqual((self.content / "extra.bin").read_bytes(), b"x")
+
     def test_explicit_targets_preserve_identifiable_workshop_wrappers_without_a_valid_id(self):
         metadata = self.workshop / "workshop.txt"
         sidecar = self.workshop / "not-for-upload.txt"
