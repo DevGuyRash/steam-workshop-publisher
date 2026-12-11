@@ -207,6 +207,49 @@ def checked_preview(preview: Path) -> Path:
     return preview
 
 
+def read_helper_result(log):
+    log.seek(0, os.SEEK_END)
+    log.seek(max(0, log.tell() - 16384))
+    messages = [line.removeprefix(RESULT_PREFIX) for line in log.read().decode("utf-8", errors="replace").splitlines()
+                if line.startswith(RESULT_PREFIX)]
+    if len(messages) != 1:
+        raise RuntimeError("Desktop Steam helper failed without a valid result. No SteamCMD fallback was attempted")
+    return json.loads(messages[0])
+
+
+def report_listing_cancellation(log, returncode, *, app_id, item_id, listing, require, unrequire):
+    result = None
+    if returncode == 0:
+        try:
+            result = read_helper_result(log)
+        except (OSError, RuntimeError, ValueError):
+            pass  # No usable receipt; the remote listing may still have changed.
+    confirmed = (isinstance(result, dict) and result.get("ok") is True
+                 and result.get("backend") == "desktop" and result.get("app_id") == app_id
+                 and result.get("item_id") == item_id and result.get("uploaded") is False
+                 and result.get("listing") is listing and result.get("require") == require
+                 and result.get("unrequire") == unrequire)
+    status = ("Steam confirmed all requested listing changes." if confirmed
+              else "Steam may have applied some or all of the listing changes.")
+    stderr = sys.stderr
+    if stderr is None:
+        return
+    message = f"Workshop item {item_id} listing interrupted. {status} Check the item in Steam before retrying.\n"
+    try:
+        try:
+            descriptor = stderr.fileno()
+        except (AttributeError, OSError, ValueError):
+            stderr.write(message)
+            flush = getattr(stderr, "flush", None)
+            if callable(flush):
+                flush()
+        else:
+            # A failed buffered write could be retried on exit and replace the signal status.
+            os.write(descriptor, message.encode(getattr(stderr, "encoding", None) or "ascii", errors="replace"))
+    except (OSError, ValueError):
+        pass  # An unavailable diagnostic stream must not replace the signal status.
+
+
 def run(app_id: str, *, content: Path | None = None, item_id: str | None = None, notes: str = "",
         runtime: Path | None = None, offline: bool = False, timeout: float = 180, description: str | None = None,
         title: str | None = None, require: tuple[str, ...] = (), unrequire: tuple[str, ...] = (),
@@ -233,8 +276,8 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
     unrequire = [positive_id(child, 64, "Required items") for child in unrequire]
     if set(require) & set(unrequire):
         raise ValueError("An item cannot be both added and removed as required")
-    if not create and (content is not None or title is not None or description is not None or preview is not None
-                       or require or unrequire):
+    listing = title is not None or description is not None or preview is not None
+    if not create and (content is not None or listing or require or unrequire):
         item_id = positive_id(item_id, 64, "Workshop updates")
     if content is not None:
         content = content.resolve(strict=True)
@@ -289,14 +332,12 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                     except subprocess.TimeoutExpired:
                         continue
             if cancelled is not None:
+                if process is not None and not create and content is None and (listing or require or unrequire):
+                    cleanup.close()  # Inspect the receipt only once the helper can no longer write it.
+                    report_listing_cancellation(log, process.poll(), app_id=app_id, item_id=item_id,
+                                                listing=listing, require=require, unrequire=unrequire)
                 raise SystemExit(128 + cancelled)
-            log.seek(0, os.SEEK_END)
-            log.seek(max(0, log.tell() - 16384))
-            messages = [line.removeprefix(RESULT_PREFIX) for line in log.read().decode("utf-8", errors="replace").splitlines()
-                        if line.startswith(RESULT_PREFIX)]
-            if len(messages) != 1:
-                raise RuntimeError("Desktop Steam helper failed without a valid result. No SteamCMD fallback was attempted")
-            result = json.loads(messages[0])
+            result = read_helper_result(log)
             if returncode != 0 or not result.get("ok"):
                 error = result.get("error", "Desktop Steam failed. No SteamCMD fallback was attempted")
                 created = result.get("created_item_id")
@@ -342,8 +383,8 @@ def worker(request: Path, runtime: Path):
             print(RESULT_PREFIX + json.dumps(result), flush=True)
             return 0
         preview = Path(data["preview"]) if data.get("preview") else None
-        if content is not None or title is not None or description is not None or preview is not None \
-                or changes["require"] or changes["unrequire"]:
+        listing = title is not None or description is not None or preview is not None
+        if content is not None or listing or changes["require"] or changes["unrequire"]:
             item_id = int(positive_id(data["item_id"], 64, "Workshop updates"))
             confirmed_changes = 0
             for _, add, child in planned_changes(content, title, description, preview=preview, **changes):
@@ -354,7 +395,9 @@ def worker(request: Path, runtime: Path):
                     steam.dependency(item_id, int(child), add, data["timeout"])
                 confirmed_changes += 1
         result = {"ok": True, "backend": "desktop", "app_id": str(app_id), "uploaded": content is not None,
-                  "listing": title is not None or description is not None or preview is not None, **changes}
+                  "listing": listing, **changes}
+        if content is None and confirmed_changes is not None:
+            result["item_id"] = str(item_id)
         code = 0
     except (ValueError, OSError, RuntimeError, AttributeError) as error:
         result, code = {"ok": False, "error": str(error), "confirmed_changes": confirmed_changes,
