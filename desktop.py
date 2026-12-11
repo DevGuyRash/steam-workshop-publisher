@@ -199,8 +199,11 @@ def planned_changes(content, title, description, require, unrequire, preview=Non
 
 def checked_preview(preview: Path) -> Path:
     preview = preview.resolve(strict=True)
-    if not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
+    size = preview.stat().st_size if preview.is_file() else None
+    if size is None or size > MAX_PREVIEW_BYTES:
         raise ValueError("The preview must be an image file of at most 1 MB")
+    if size == 0:
+        raise ValueError("The preview image file is empty")
     return preview
 
 
@@ -377,7 +380,7 @@ def main():
     listing.add_argument("--item-id", required=True)
     listing.add_argument("--title", help="Replacement title, one line of at most 128 bytes")
     listing.add_argument("--description-file", type=Path, help="UTF-8 text that replaces the description")
-    listing.add_argument("--preview", type=Path, help="Image of at most 1 MB that replaces the main preview image")
+    listing.add_argument("--preview", type=Path, help="Nonempty image of at most 1 MB that replaces the main preview image")
     listing.add_argument("--require", action="append", default=[], metavar="ITEM_ID", help="Add a required Workshop item; repeatable")
     listing.add_argument("--unrequire", action="append", default=[], metavar="ITEM_ID", help="Remove a required Workshop item; repeatable")
     listing.add_argument("--offline", action="store_true", help="Use only the cached runtime; Steam itself must still be online")
