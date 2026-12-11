@@ -120,6 +120,11 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
         raise ValueError("Creating an item needs a Project Zomboid Workshop folder with Contents and workshop.txt")
     regular_stat(metadata)
     _, _, values = workshop_metadata(metadata.read_text(encoding="utf-8"))
+    return path, new_item_listing_fields(values, path / "preview.png")
+
+
+def new_item_listing_fields(values: dict[str, list[str]], preview: Path) -> dict:
+    """Validate first-publication listing fields, including the preview file type and size."""
     if values.get("id"):
         raise ValueError(f"workshop.txt already names item {values['id'][0].strip()}; publish to it instead of creating another")
     if len(values.get("title", [])) != 1:
@@ -129,12 +134,11 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
         raise ValueError("workshop.txt needs visibility=public, friendsOnly, private or unlisted")
     if len(visibilities) > 1:
         raise ValueError("workshop.txt has conflicting visibility= entries; choose one visibility")
-    preview = path / "preview.png"
     if preview.is_symlink() or not preview.is_file() or preview.stat().st_size > MAX_PREVIEW_BYTES:
         raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
     regular_stat(preview)
     tags = [tag for line in values.get("tags", []) for tag in line.split(";") if tag.strip()]
-    return path, {
+    return {
         "title": listing_title(values["title"][0]),
         "description": listing_description("\n".join(values.get("description", [])).encode("utf-8")),
         "tags": listing_tags(tags),

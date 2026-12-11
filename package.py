@@ -80,7 +80,7 @@ def report(message: str) -> None:
         pass  # A missing diagnostic stream must not replace the primary result.
 
 
-def has_workshop_item(metadata: Path) -> bool:
+def has_workshop_wrapper(metadata: Path, preview: Path | None) -> bool:
     limit = 65_536
     data = read_regular(metadata, limit)
     if len(data) > limit:
@@ -88,6 +88,13 @@ def has_workshop_item(metadata: Path) -> bool:
     try:
         _, _, values = workshop_metadata(data.decode("utf-8"))
         ids = values.get("id", [])
+        if not ids and preview is not None:
+            # Recognize a real new-item listing without mistaking generic workshop.txt notes for wrappers.
+            from folder import new_item_listing_fields
+            if regular_stat(preview).st_size == 0:
+                return False
+            new_item_listing_fields(values, preview)
+            return True
         if len(ids) != 1:
             return False
         positive_id(ids[0].strip(), 64, "Workshop updates")
@@ -177,7 +184,8 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str, *,
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Output already exists: {output}")
     metadata = files.get("Contents/workshop.txt")
-    if has_workshop_contents and metadata is not None and has_workshop_item(metadata):
+    preview = files.get("Contents/preview.png")
+    if has_workshop_contents and metadata is not None and has_workshop_wrapper(metadata, preview):
         raise ValueError("You selected a Workshop root. Pass its Contents subdirectory as the content input.")
 
     # Build complete artifacts before reserving the destination, and roll back
