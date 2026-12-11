@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 
 from publisher import (MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, MEMBER_CHUNK_BYTES, digest, file_sha256,
-                       positive_id, release_notes, release_version, workshop_values)
+                       positive_id, read_notes_file, release_notes, release_version, workshop_values)
 from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
 
 
@@ -186,6 +186,6 @@ if __name__ == "__main__":
     try:
         build(args.content, args.id, args.version,
               args.out or Path(".local/packages") / f"{args.id}-{args.version}",
-              args.notes_file.read_bytes().decode("utf-8") if args.notes_file else f"Release v{args.version}\n")
+              read_notes_file(args.notes_file) if args.notes_file else f"Release v{args.version}\n")
     except (ValueError, OSError) as error:
         parser.exit(1, str(error) + "\n")
