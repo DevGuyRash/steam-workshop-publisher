@@ -15,7 +15,7 @@ from content_files import check_names, content_name, content_tree, open_regular,
 from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, MEMBER_CHUNK_BYTES,
                        add_backend_arguments, add_description_argument, listing_description, listing_tags,
                        listing_title, positive_id, positive_timeout, publish_content, read_description,
-                       read_notes_file, release_notes, workshop_values, workshop_vdf)
+                       read_notes_file, release_notes, workshop_metadata, workshop_vdf)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -83,13 +83,12 @@ def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple
         if metadata.is_symlink() or metadata.stat().st_size > 65536:
             raise ValueError("Invalid Workshop metadata file")
         regular_stat(metadata)
-        lines = metadata.read_text(encoding="utf-8").splitlines()
-        values = workshop_values(lines)
+        _, body, values = workshop_metadata(metadata.read_text(encoding="utf-8"))
         # An explicitly targeted non-Zomboid content folder can have a
         # workshop.txt note unrelated to packaging. Keep blank or recognizable
         # listings on the wrapper path, even if the listing ID is invalid.
         use_workshop_layout = (app_id in {None, DEFAULT_APP_ID} or item_id is None
-                               or not any(line.strip() for line in lines)
+                               or not body.strip()
                                or any(key.casefold() in WORKSHOP_METADATA_FIELDS for key in values))
         if use_workshop_layout:
             if item_id is None:
@@ -120,7 +119,7 @@ def new_item_listing(path: Path) -> tuple[Path, dict]:
     if not (path / "Contents").is_dir() or not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size > 65536:
         raise ValueError("Creating an item needs a Project Zomboid Workshop folder with Contents and workshop.txt")
     regular_stat(metadata)
-    values = workshop_values(metadata.read_text(encoding="utf-8").splitlines())
+    _, _, values = workshop_metadata(metadata.read_text(encoding="utf-8"))
     if values.get("id"):
         raise ValueError(f"workshop.txt already names item {values['id'][0].strip()}; publish to it instead of creating another")
     if len(values.get("title", [])) != 1:
@@ -149,11 +148,12 @@ class _ItemIDConflict(ValueError):
 def record_item_id(metadata: Path, item_id: str) -> bool:
     """Record a confirmed ID if not already saved, returning whether the file changed."""
     with metadata.open(encoding="utf-8", newline="") as original:
-        lines = original.read().splitlines(keepends=True)
+        text = original.read()
         mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
     # The user can save workshop.txt while Steam is replying. Honor any ID already
     # visible on this read; the later replace is not a compare-and-swap.
-    ids = workshop_values(lines).get("id", [])
+    bom, body, values = workshop_metadata(text)
+    ids = values.get("id", [])
     if ids:
         if len(ids) != 1:
             raise _ItemIDConflict("multiple id= entries; existing metadata left unchanged")
@@ -166,6 +166,7 @@ def record_item_id(metadata: Path, item_id: str) -> bool:
                                   "existing metadata left unchanged")
         return False
 
+    lines = body.splitlines(keepends=True)
     at = next((index + 1 for index, line in enumerate(lines) if line.startswith("version=")), 0)
     newline = next((end for end in ("\r\n", "\n", "\r") if lines and lines[0].endswith(end)), "\n")
     if at and at == len(lines) and not lines[-1].endswith(("\n", "\r")):
@@ -178,6 +179,7 @@ def record_item_id(metadata: Path, item_id: str) -> bool:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=metadata.parent,
                                          prefix=f".{metadata.name}-", suffix=".tmp", delete=False) as target:
             temporary = Path(target.name)
+            target.write(bom)
             target.writelines(lines)
         if os.name == "posix":
             temporary.chmod(mode)
