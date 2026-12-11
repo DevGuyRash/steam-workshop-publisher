@@ -757,7 +757,32 @@ class PackageMemberStreaming(unittest.TestCase):
     def artifacts(self, folder):
         return {path.name: path.read_bytes() for path in folder.iterdir()}
 
-    def test_stock_initial_allowance_streams_from_one_verified_open(self):
+    def legacy_artifacts(self):
+        # Independent buffered reference for these small fixtures, never a second
+        # call into the implementation being tested.
+        raw = io.BytesIO()
+        files = {}
+        with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(self.content.rglob("*")):
+                if not path.is_file():
+                    continue
+                name = "Contents/" + path.relative_to(self.content).as_posix()
+                info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                data = path.read_bytes()
+                archive.writestr(info, data)
+                files[name] = hashlib.sha256(data).hexdigest()
+        archive_bytes = raw.getvalue()
+        notes = "fixture café".encode("utf-8")
+        manifest = {"id": "Example", "version": "1.2.3", "archiveSha256": hashlib.sha256(archive_bytes).hexdigest(),
+                    "notesSha256": hashlib.sha256(notes).hexdigest(), "files": files}
+        manifest_bytes = (json.dumps(manifest, indent=2) + "\n").replace("\n", os.linesep).encode("ascii")
+        return {"Example-1.2.3.zip": archive_bytes, "manifest.json": manifest_bytes, "release-notes.txt": notes}
+
+    def test_stock_and_higher_caps_read_one_verified_source_in_bounded_chunks(self):
+        self.asset.write_bytes(b"r" * 640_001)
+        identity = self.asset.stat()
         original = os.fdopen
         opened = []
         requests = []
@@ -778,20 +803,29 @@ class PackageMemberStreaming(unittest.TestCase):
 
             def read(self, size=-1):
                 if not 0 < size <= 256 * 1024:
-                    raise AssertionError("whole-file source read at the stock package cap")
+                    raise AssertionError(f"source read({size}) exceeds the 256 KiB chunk limit")
                 requests.append(size)
                 return self.stream.read(size)
 
         def open_fd(fd, *args, **kwargs):
-            opened.append(fd)
-            return GuardedRead(original(fd, *args, **kwargs))
+            stream = original(fd, *args, **kwargs)
+            if os.path.samestat(os.fstat(fd), identity):
+                opened.append(fd)
+                return GuardedRead(stream)
+            return stream
 
-        with patch.object(package, "MAX_BYTES", 1 << 30), patch.object(os, "fdopen", open_fd):
-            out = self.build("bounded")
-        self.assertEqual(len(opened), 1)
-        self.assertGreaterEqual(len(requests), 2)
-        with zipfile.ZipFile(out / "Example-1.2.3.zip") as archive:
-            self.assertEqual(archive.read("Contents/sample.bin"), self.asset.read_bytes())
+        for cap in (1 << 30, (1 << 30) + 1):
+            with self.subTest(cap=cap), patch.object(package, "MAX_BYTES", cap), patch.object(os, "fdopen", open_fd):
+                opened.clear()
+                requests.clear()
+                with patch.object(tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as spool:
+                    out = self.build(f"bounded-{cap}")
+                if cap == 1 << 30:
+                    spool.assert_not_called()
+                self.assertEqual(len(opened), 1)
+                self.assertGreaterEqual(len(requests), 4)
+                with zipfile.ZipFile(out / "Example-1.2.3.zip") as archive:
+                    self.assertEqual(archive.read("Contents/sample.bin"), self.asset.read_bytes())
 
     def test_split_writes_match_the_legacy_zip_manifest_and_notes(self):
         fixtures = {"empty.txt": b"", "compressible.bin": b"fit" * 170_000,
@@ -801,11 +835,11 @@ class PackageMemberStreaming(unittest.TestCase):
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(data)
 
-        with patch.object(package, "MAX_BYTES", 2 * 1024 * 1024):
-            bounded = self.build("streamed")
-            with patch.object(package, "can_stream_member", return_value=False):
-                legacy = self.build("buffered")
-        self.assertEqual(self.artifacts(bounded), self.artifacts(legacy))
+        expected = self.legacy_artifacts()
+        for cap in (2 * 1024 * 1024, 2 << 30):
+            with self.subTest(cap=cap), patch.object(package, "MAX_BYTES", cap):
+                bounded = self.build(f"split-{cap}")
+                self.assertEqual(self.artifacts(bounded), expected)
         manifest = json.loads((bounded / "manifest.json").read_text(encoding="utf-8"))
         with zipfile.ZipFile(bounded / "Example-1.2.3.zip") as archive:
             for name, data in fixtures.items():
@@ -816,17 +850,25 @@ class PackageMemberStreaming(unittest.TestCase):
 
     def test_lowered_zip64_threshold_keeps_legacy_actual_length_and_headers(self):
         threshold = 4096
-        local_sizes = ((3900, 20), (3901, 45))
-        for size, version in local_sizes:
+        verified_open = package.open_regular
+        for size, version in ((3900, 20), (3901, 45), (4097, 45)):
             with self.subTest(size=size):
-                self.asset.write_bytes(b"r" * size)
+                data = b"r" * size
+                # Model a file growing/shrinking during the read. Discovery and
+                # fstat see the other side of the local ZIP64 header boundary.
+                self.asset.write_bytes(b"r" * (3901 if size == 3900 else 3900))
+
+                @contextmanager
+                def changing_source(path):
+                    with verified_open(path) as stream, io.BytesIO(data) as live:
+                        with patch.object(stream, "read", live.read):
+                            yield stream
+
                 with patch.object(zipfile, "ZIP64_LIMIT", threshold), patch.object(package, "MAX_BYTES", 8192):
-                    with patch.object(package, "write_streamed_member",
-                                      side_effect=AssertionError("ZIP64-uncertain member was streamed")):
+                    with patch.object(package, "open_regular", changing_source):
                         actual = self.build(f"near-{size}")
-                    with patch.object(package, "can_stream_member", return_value=False):
-                        expected = self.build(f"legacy-{size}")
-                self.assertEqual(self.artifacts(actual), self.artifacts(expected))
+                    self.asset.write_bytes(data)
+                    self.assertEqual(self.artifacts(actual), self.legacy_artifacts())
                 with zipfile.ZipFile(actual / "Example-1.2.3.zip") as archive:
                     info = archive.getinfo("Contents/sample.bin")
                     self.assertEqual(info.extract_version, version)
@@ -843,14 +885,16 @@ class PackageMemberStreaming(unittest.TestCase):
             with source_open(path) as stream:
                 yield stream
 
-        with patch.object(package, "MAX_BYTES", remaining), patch.object(package, "open_regular", changed_at_open):
-            with self.assertRaisesRegex(ValueError, "Content grew beyond the package size limit"):
-                self.build("overflow")
-        self.assertFalse((self.root / "overflow").exists())
-        self.assertEqual(list(self.root.glob(".package-*")), [])
-        self.asset.write_bytes(b"r" * remaining)
-        with patch.object(package, "MAX_BYTES", remaining):
-            self.build("retry-exact")
+        for threshold in (zipfile.ZIP64_LIMIT, 1024):
+            with self.subTest(threshold=threshold), patch.object(zipfile, "ZIP64_LIMIT", threshold), patch.object(package, "MAX_BYTES", remaining):
+                self.asset.write_bytes(b"small")
+                with patch.object(package, "open_regular", changed_at_open):
+                    with self.assertRaisesRegex(ValueError, "Content grew beyond the package size limit"):
+                        self.build("overflow")
+                self.assertFalse((self.root / "overflow").exists())
+                self.assertEqual(list(self.root.glob(".package-*")), [])
+                self.asset.write_bytes(b"r" * remaining)
+                self.build(f"retry-exact-{threshold}")
 
     def test_identity_mismatch_is_refused_before_destination(self):
         source_identity = self.asset.stat()

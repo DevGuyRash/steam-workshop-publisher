@@ -31,13 +31,37 @@ class PackageRecovery(unittest.TestCase):
                          {'Example-1.2.3.zip', 'manifest.json', 'release-notes.txt'})
 
     def test_read_and_archive_failures_are_retryable(self):
-        cases = ((True, 'package.open_regular'), (True, 'package.zipfile.ZipFile.open'),
-                 (False, 'package.read_regular'), (False, 'package.zipfile.ZipFile.writestr'))
-        for streamed, target in cases:
-            with self.subTest(streamed=streamed, target=target):
-                with patch('package.can_stream_member', return_value=streamed), patch(target, side_effect=OSError('injected')):
+        stock = 1 << 30
+        cases = ((stock, 'package.open_regular'), (stock, 'package.zipfile.ZipFile.open'),
+                 (stock + 1, 'package.open_regular'), (stock + 1, 'package.zipfile.ZipFile.open'),
+                 (stock + 1, 'package.tempfile.TemporaryFile'))
+        for cap, target in cases:
+            with self.subTest(cap=cap, target=target), patch.object(package, 'MAX_BYTES', cap):
+                with patch(target, side_effect=OSError('injected')):
                     with self.assertRaisesRegex(OSError, 'injected'):
                         self.build()
+                self.assert_retry()
+                for p in self.output.iterdir():
+                    p.unlink()
+                self.output.rmdir()
+
+    def test_spool_io_failures_release_the_handle_and_are_retryable(self):
+        for method in ('write', 'read'):
+            with self.subTest(method=method), patch.object(package, 'MAX_BYTES', (1 << 30) + 1):
+                spool = io.BytesIO()
+                original = getattr(spool, method)
+
+                def fail(*args):
+                    result = original(*args)
+                    # Fail after staging bytes or after replaying the first chunk.
+                    if method == 'write' or not result:
+                        raise OSError('injected spool failure')
+                    return result
+
+                with patch.object(package.tempfile, 'TemporaryFile', return_value=spool), patch.object(spool, method, fail):
+                    with self.assertRaisesRegex(OSError, 'injected spool failure'):
+                        self.build()
+                self.assertTrue(spool.closed)
                 self.assert_retry()
                 for p in self.output.iterdir():
                     p.unlink()
