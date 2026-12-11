@@ -1,5 +1,6 @@
 """Portable CLI, backend, filesystem and native ABI checks. Never upload to real Steam."""
 
+from codecs import BOM_UTF8
 from contextlib import contextmanager
 import contextlib
 import ctypes as C
@@ -448,6 +449,36 @@ class NativeABI(unittest.TestCase):
             again = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual(again.returncode, 1)
             self.assertIn("already names item 4242424242424", again.stderr)
+
+    def test_folder_create_preserves_bom_and_crlf_when_recording_item_id(self):
+        title = "title=Example ü\r\n".encode("utf-8")
+        listing = title + b"visibility=private\r\ndescription=An unterminated final line"
+        for version in (b"version=1\r\n", b""):
+            with self.subTest(version_first=bool(version)), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                cache = self.isolated_cli(root)
+                workshop = self.zomboid_folder(root)
+                metadata = workshop / "workshop.txt"
+                metadata.write_bytes(BOM_UTF8 + version + listing)
+                expected = BOM_UTF8 + version + b"id=4242424242424\r\n" + listing
+                record = root / "record.txt"
+                args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish",
+                        "--backend", "desktop", "--offline", "--runtime-dir", str(cache), "--timeout", "5"]
+                env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root), "PYTHONIOENCODING": "utf-8",
+                       "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_RECORD": str(record), "WORKSHOP_TEST_MODE": "0"}
+                result = subprocess.run(args, cwd=root, capture_output=True, encoding="utf-8", timeout=30, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Created Workshop item 4242424242424", result.stdout)
+                self.assertIn("title=Example ü", record.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(metadata.read_bytes(), expected)
+
+                # A second create must refuse before the native fixture is reached.
+                record.unlink()
+                result = subprocess.run(args, cwd=root, capture_output=True, encoding="utf-8", timeout=30, env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("already names item 4242424242424", result.stderr)
+                self.assertFalse(record.exists())
+                self.assertEqual(metadata.read_bytes(), expected)
 
     def test_folder_create_reports_confirmed_item_when_workshop_txt_replace_fails(self):
         # Run the real CLI plus native stub; inject only the final metadata replacement failure.

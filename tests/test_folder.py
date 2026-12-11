@@ -1,3 +1,4 @@
+from codecs import BOM_UTF8
 import hashlib
 import io
 import json
@@ -48,6 +49,22 @@ class FolderCLI(unittest.TestCase):
         self.assertNotIn("Published", output)
         self.assertEqual((self.content / "example.lua").read_bytes(), b"return 42\n")
         self.assertEqual(sorted(p.name for p in self.workshop.iterdir()), ["Contents", "workshop.txt"])
+
+    def test_bom_prefixed_item_id_is_detected_without_hiding_duplicates(self):
+        metadata, _ = self.prepare_new_item()
+        existing = BOM_UTF8 + b"id=1234\r\ntitle=Example\r\nvisibility=public\r\ndescription=Fixture\r\n"
+        cases = (
+            ("update", existing, (), True, "Validated 1 files for Steam app 108600, existing Workshop item 1234"),
+            ("create", existing, ("--create",), False, "already names item 1234"),
+            ("ambiguous", existing + b"id=5678\r\n", (), False, "needs one existing id="),
+        )
+        for mode, before, flags, success, message in cases:
+            with self.subTest(mode=mode):
+                metadata.write_bytes(before)
+                output = self.run_cli(self.workshop, "--dry-run", "--backend", "desktop", "--offline",
+                                      *flags, success=success)
+                self.assertIn(message, output)
+                self.assertEqual(metadata.read_bytes(), before)
 
     def test_plain_content_supports_another_game_without_a_registry_or_manifest(self):
         output = self.run_cli(self.content, "--app-id", "440", "--item-id", "5678", "--dry-run")
@@ -365,13 +382,16 @@ print('Success. Published item 1234.')
 
     def test_create_does_not_rewrite_a_matching_receipt_saved_during_upload(self):
         item_id = "4242424242424"
-        edited = (f"version=1\r\ntitle=Édité during upload\r\nvisibility=private\r\n"
-                  f"id={item_id}\r\ndescription=Leave these lines and the missing final newline alone").encode("utf-8")
-        actual, saved, output, diagnostics = self.create_with_editor_save(item_id, edited)
-        self.assertEqual(actual, (0, edited, saved), output + diagnostics)
-        self.assertIn(f"Created Workshop item {item_id} and published its content", output)
-        self.assertIn(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}", output)
-        self.assertNotIn(f"Wrote id={item_id}", output)
+        body = (f"id={item_id}\r\nversion=1\r\ntitle=Édité during upload\r\nvisibility=private\r\n"
+                "description=Leave these lines and the missing final newline alone").encode("utf-8")
+        for prefix in (b"", BOM_UTF8):
+            with self.subTest(bom=bool(prefix)):
+                edited = prefix + body
+                actual, saved, output, diagnostics = self.create_with_editor_save(item_id, edited)
+                self.assertEqual(actual, (0, edited, saved), output + diagnostics)
+                self.assertIn(f"Created Workshop item {item_id} and published its content", output)
+                self.assertIn(f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}", output)
+                self.assertNotIn(f"Wrote id={item_id}", output)
 
     def test_create_preserves_different_or_ambiguous_receipts_saved_during_upload(self):
         item_id, other = "4242424242424", "9000000000001"

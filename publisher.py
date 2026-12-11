@@ -42,14 +42,17 @@ class Mod:
     app_id: str = DEFAULT_APP_ID
 
 
-def workshop_values(lines: list[str]) -> dict[str, list[str]]:
-    """Parse workshop.txt fields without discarding duplicate entries."""
+def workshop_metadata(text: str) -> tuple[str, str, dict[str, list[str]]]:
+    """Return the optional BOM, unchanged body, and fields (including duplicates)."""
+    bom = "\ufeff"
+    prefix = bom if text.startswith(bom) else ""
+    body = text[len(prefix):]
     values: dict[str, list[str]] = {}
-    for line in lines:
+    for line in body.splitlines():
         key, separator, value = line.partition("=")
         if separator:
             values.setdefault(key.strip(), []).append(value)
-    return values
+    return prefix, body, values
 
 
 def positive_id(value: str, bits: int, label: str) -> str:

@@ -1,5 +1,6 @@
 """Exercise packaging through its CLI without contacting GitHub or Steam."""
 
+from codecs import BOM_UTF8
 import hashlib
 import json
 import os
@@ -86,6 +87,30 @@ class PackageMetadata(unittest.TestCase):
             self.assertIn("Contents subdirectory", result.stderr)
             self.assertFalse(rejected.parent.exists())
 
+    def test_workshop_root_with_bom_prefixed_id_is_not_packaged_as_plain_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wrapper = root / "Workshop"
+            content = wrapper / "Contents"
+            content.mkdir(parents=True)
+            (content / "fixture.txt").write_bytes(b"Fixture payload")
+            metadata = wrapper / "workshop.txt"
+            before = BOM_UTF8 + b"id=1234567890\r\nversion=1\r\ntitle=Example Mod\r\n"
+            metadata.write_bytes(before)
+
+            output = root / "unused-parent" / "release"
+            result = self.run_package(wrapper, output)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("Contents subdirectory", result.stderr)
+            self.assertFalse(output.parent.exists())
+            self.assertEqual(metadata.read_bytes(), before)
+
+            result = self.run_package(content, output)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with zipfile.ZipFile(output / "ExampleMod-0.1.1.zip") as archive:
+                self.assertEqual(archive.namelist(), ["Contents/fixture.txt"])
+                self.assertEqual(archive.read("Contents/fixture.txt"), b"Fixture payload")
+
     def test_workshop_lookalikes_keep_their_generic_payload(self):
         valid = b"version=1\nid=1234567890\n"
         cases = (
@@ -95,6 +120,7 @@ class PackageMetadata(unittest.TestCase):
             ("Contents/data.txt", "workshop.txt", b"An ordinary note about the workshop."),
             ("Contents/data.txt", "workshop.txt", b"version=1\nid=0\n"),
             ("Contents/data.txt", "workshop.txt", b"id=1\nid=2\n"),
+            ("Contents/data.txt", "workshop.txt", BOM_UTF8 + b"id=1\nid=2\n"),
             ("Contents/data.txt", "workshop.txt", b"id=1\n\tid = 2\n"),
             ("Contents/data.txt", "workshop.txt", valid + b"\xff"),
             ("Contents/data.txt", "workshop.txt", valid + b"x" * 65_536),
