@@ -192,6 +192,47 @@ sys.exit({exit_code})
         self.prepare()
         self.assertEqual((self.stage / "release-notes.txt").read_bytes(), (self.assets / "release-notes.txt").read_bytes())
 
+    def test_prepare_rejects_duplicate_manifest_keys_without_leaving_a_stage(self):
+        path = self.assets / "manifest.json"
+        original = path.read_text(encoding="utf-8")
+        file_digest = json.loads(original)["files"][MEMBER]
+        stale_digest = hashlib.sha256(b"an older fixture").hexdigest()
+        for label, key, repeated in (
+            ("archive-conflict", "archiveSha256", stale_digest),
+            ("member-conflict", MEMBER, stale_digest),
+            ("member-repeat", MEMBER, file_digest),
+        ):
+            with self.subTest(label=label):
+                self.stage = self.root / label
+                field = json.dumps(key) + ":"
+                self.assertEqual(original.count(field), 1)
+                repeated_field = f"{field} {json.dumps(repeated)}, {field}"
+                ambiguous = original.replace(field, repeated_field, 1)
+                path.write_text(ambiguous, encoding="utf-8")
+                self.assertIn("manifest.json must not contain duplicate JSON keys", self.prepare(success=False))
+                self.assertFalse(self.stage.exists())
+                self.assertEqual(list(self.root.glob(".workshop-stage-*")), [])
+                self.assertEqual(path.read_text(encoding="utf-8"), ambiguous)
+
+        # The ordinary legacy manifest and its unmodified assets still work.
+        self.stage = self.root / "stage"
+        path.write_text(original, encoding="utf-8")
+        self.prepare()
+        self.assertEqual((self.stage / MEMBER).read_bytes(), b"id=ExampleMod\nmodversion=0.1.1\n")
+
+    def test_checked_stage_rejects_duplicate_manifest_keys(self):
+        self.prepare()
+        path = self.stage / "manifest.json"
+        original = path.read_text(encoding="utf-8")
+        path.write_text('{"files": {}, ' + original[1:], encoding="utf-8")
+        with patch.dict(os.environ, self.env), self.assertRaisesRegex(
+                ValueError, "manifest.json must not contain duplicate JSON keys"):
+            checked_stage(self.stage)
+        path.write_text(original, encoding="utf-8")
+        with patch.dict(os.environ, self.env):
+            mod, tag = checked_stage(self.stage)
+        self.assertEqual((mod.mod_id, tag), ("ExampleMod", "v0.1.1"))
+
     def test_prepare_does_not_read_the_downloaded_zip_all_at_once(self):
         archive = self.assets / "ExampleMod-0.1.1.zip"
         notes = self.assets / "release-notes.txt"
