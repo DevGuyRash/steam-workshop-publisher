@@ -71,6 +71,31 @@ class CreatePreviewCLI(unittest.TestCase):
         self.assertIn("preview: preview.png", run.stdout)
         self.assertEqual(run.stderr, "")
 
+    def test_redirected_listing_output_does_not_change_unicode_content_or_receipts(self):
+        self.preview.write_bytes(PNG)
+        title, tag = "Mod café (雪)", "氷"
+        self.metadata.write_text(
+            f"title={title}\ntags={tag}\ndescription=Listing\nvisibility=private\n", encoding="utf-8")
+        package = self.root / "Workshop 雪"
+        self.workshop.rename(package)
+        output = io.BytesIO()
+        backend = Mock(return_value={"item_id": "1234"})
+        with io.TextIOWrapper(output, encoding="cp1252", errors="strict") as stream, \
+                patch.object(folder, "UPLOAD_ROOT", self.scratch / "obs 雪"), \
+                patch.dict(sys.modules, {"desktop": SimpleNamespace(run=backend)}), redirect_stdout(stream):
+            self.assertEqual(folder.create_folder(package, "", True, backend="desktop", offline=True), "1234")
+            stream.flush()
+            shown = output.getvalue().decode("cp1252")
+        backend.assert_called_once()
+        self.assertEqual(backend.call_args.kwargs["title"], title)
+        self.assertEqual(backend.call_args.kwargs["tags"], [tag])
+        self.assertIn(r"Mod café (\u96ea)", shown)
+        self.assertIn(r"Tags: \u6c37;", shown)
+        self.assertIn("Upload snapshot:", shown)
+        self.assertIn("Wrote id=1234", shown)
+        metadata = (package / "workshop.txt").read_text(encoding="utf-8")
+        self.assertEqual(metadata, f"id=1234\ntitle={title}\ntags={tag}\ndescription=Listing\nvisibility=private\n")
+
     def test_conflicting_or_invalid_visibility_declarations_are_not_previewed(self):
         self.preview.write_bytes(PNG)
         for declared in (("public", "private"), ("private", "public"),

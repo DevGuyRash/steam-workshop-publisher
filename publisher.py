@@ -33,6 +33,13 @@ REQUIRED_CONFIG_FIELDS = {"mod_id", "item_id", "archive"}
 CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"app_id"}
 
 
+def print_status(message: str, *, flush: bool = False) -> None:
+    """Escape only the console copy, never the path, listing or artifact itself."""
+    if encoding := getattr(sys.stdout, "encoding", None):
+        message = message.encode(encoding, errors="backslashreplace").decode(encoding)
+    print(message, flush=flush)
+
+
 @dataclass(frozen=True)
 class Mod:
     source: str
