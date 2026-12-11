@@ -69,7 +69,7 @@ The ZIP contains `Contents/<relative content path>`. The manifest records the mo
 }
 ```
 
-Manifests from older or external producers may omit `notesSha256`. They still validate, but cannot detect swapped notes on their own. An explicit `publisher.py prepare --notes-sha256 <digest>` always checks the downloaded notes; when the manifest also supplies a digest, both must match.
+Manifest JSON keys, including paths in `files`, must be unique. Manifests from older or external producers may omit `notesSha256`. They still validate, but cannot detect swapped notes on their own. An explicit `publisher.py prepare --notes-sha256 <digest>` always checks the downloaded notes; when the manifest also supplies a digest, both must match.
 
 The packager accepts regular files and rejects symlinks, special files, Git, Mercurial, Subversion metadata, and environment files at every depth. It rejects invalid input before creating release assets. Keep game libraries, credentials, saves, and downloaded dependencies outside the chosen content directory. Drafts, prereleases, older tags, changed staged files, and mismatched hashes cannot upload through the release path.
 

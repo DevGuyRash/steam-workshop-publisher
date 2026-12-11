@@ -176,7 +176,15 @@ def package_path(name: str, mod: Mod) -> PurePosixPath:
 
 
 def load_manifest(path: Path) -> dict:
-    manifest = json.loads(path.read_text(encoding="utf-8"))
+    def require_unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("manifest.json must not contain duplicate JSON keys")
+            result[key] = value
+        return result
+
+    manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=require_unique_keys)
     if not isinstance(manifest, dict):
         raise ValueError("manifest.json must contain a JSON object with id, version, archiveSha256, and files fields")
     return manifest
