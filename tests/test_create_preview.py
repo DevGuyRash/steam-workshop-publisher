@@ -32,11 +32,15 @@ class CreatePreviewCLI(unittest.TestCase):
         (self.workshop / "Contents").mkdir(parents=True)
         (self.workshop / "Contents" / "fixture.txt").write_bytes(b"Fixture content\n")
         self.metadata = self.workshop / "workshop.txt"
-        self.metadata.write_bytes(b"version=1\ntitle=Fixture\ndescription=Fixture listing\nvisibility=private\n")
+        self.write_visibility("private")
         self.preview = self.workshop / "preview.png"
         self.home, self.scratch = self.root / "home", self.root / "scratch"
         self.home.mkdir()
         self.scratch.mkdir()
+
+    def write_visibility(self, *declared):
+        body = "version=1\ntitle=Fixture\ndescription=Fixture listing\n"
+        self.metadata.write_bytes((body + "".join(f"visibility={value}\n" for value in declared)).encode("utf-8"))
 
     def sources(self):
         return {path.relative_to(self.workshop): path.read_bytes() if path.is_file() else None
@@ -66,6 +70,49 @@ class CreatePreviewCLI(unittest.TestCase):
         self.assertIn('Validated 1 files for Steam app 108600, new Workshop item "Fixture"', run.stdout)
         self.assertIn("preview: preview.png", run.stdout)
         self.assertEqual(run.stderr, "")
+
+    def test_conflicting_or_invalid_visibility_declarations_are_not_previewed(self):
+        self.preview.write_bytes(PNG)
+        for declared in (("public", "private"), ("private", "public"),
+                         ("private", "everyone"), ("public", " \t")):
+            with self.subTest(declared=declared):
+                self.write_visibility(*declared)
+                run = self.run_cli("--create")
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertEqual(run.stdout, "")
+                self.assertIn("visibility", run.stderr.lower())
+
+    def test_supported_single_or_equivalent_visibility_declarations_are_still_previewed(self):
+        self.preview.write_bytes(PNG)
+        cases = (
+            (("public",), "public"),
+            ((" \tPRIVATE ",), "private"),
+            (("friendsOnly",), "friends"),
+            (("unlisted",), "unlisted"),
+            ((" FrIeNdSOnLy\t", " friends "), "friends"),
+            (("friends", "FRIENDSONLY"), "friends"),
+            (("public", " PUBLIC\t"), "public"),
+        )
+        for declared, expected in cases:
+            with self.subTest(declared=declared):
+                self.write_visibility(*declared)
+                run = self.run_cli("--create")
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f"visibility: {expected};", run.stdout)
+                self.assertEqual(run.stderr, "")
+
+    def test_create_rejects_conflicting_visibility_before_staging_or_backend(self):
+        self.preview.write_bytes(PNG)
+        self.write_visibility("public", "private")
+        before = self.sources()
+        backend = Mock(side_effect=AssertionError("must stop before the mocked desktop backend"))
+        with patch.object(folder, "_FolderStage", side_effect=AssertionError("must stop before staging")) as stage, \
+                patch.dict(sys.modules, {"desktop": SimpleNamespace(run=backend)}):
+            with self.assertRaisesRegex(ValueError, "visibility"):
+                folder.create_folder(self.workshop, "", True, backend="desktop", offline=True)
+        stage.assert_not_called()
+        backend.assert_not_called()
+        self.assertEqual(before, self.sources())
 
     def test_empty_preview_is_rejected_before_reporting_validation(self):
         self.preview.write_bytes(b"")
