@@ -11,10 +11,11 @@ import subprocess
 import sys
 import tempfile
 
-from content_files import check_names, content_name, content_tree, read_regular, regular_stat
-from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, add_backend_arguments,
-                       add_description_argument, listing_description, listing_tags, listing_title, positive_id,
-                       positive_timeout, publish_content, read_description, release_notes, workshop_values, workshop_vdf)
+from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
+from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, MEMBER_CHUNK_BYTES,
+                       add_backend_arguments, add_description_argument, listing_description, listing_tags,
+                       listing_title, positive_id, positive_timeout, publish_content, read_description,
+                       release_notes, workshop_values, workshop_vdf)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -266,14 +267,17 @@ def snapshot(source: Path, destination: Path) -> tuple[int, str]:
         if count > MAX_FILES:
             raise ValueError("Content exceeds the supported file count")
         names.append(name)
-        data = read_regular(path, MAX_BYTES - total)
-        total += len(data)
-        if total > MAX_BYTES:
-            raise ValueError("Content exceeds WORKSHOP_MAX_BYTES")
         target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        fingerprint.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+        file_hash = hashlib.sha256()
+        with open_regular(path) as original, target.open("wb") as staged:
+            while chunk := original.read(min(MEMBER_CHUNK_BYTES, MAX_BYTES - total + 1)):
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise ValueError("Content exceeds WORKSHOP_MAX_BYTES")
+                staged.write(chunk)
+                file_hash.update(chunk)
+        fingerprint.update(name.encode("utf-8") + b"\0" + file_hash.digest())
     if not count:
         raise ValueError("Content folder is empty")
     check_names(names)
