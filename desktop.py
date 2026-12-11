@@ -21,6 +21,7 @@ from publisher import (
 from steam_runtime import install, runtime_root
 
 RESULT_PREFIX = "WORKSHOP_DESKTOP_RESULT="
+HELPER_LOG_TAIL_BYTES = 16 * 1024
 
 
 class UpdateResult(C.Structure):
@@ -207,10 +208,14 @@ def checked_preview(preview: Path) -> Path:
     return preview
 
 
-def read_helper_result(log):
+def read_helper_result(log, require, unrequire):
+    # Preserve native-log headroom plus the validated ASCII IDs, JSON quotes and separators.
+    limit = HELPER_LOG_TAIL_BYTES + sum(
+        len(child) + 4 for children in (require, unrequire) for child in children
+    )
     log.seek(0, os.SEEK_END)
-    log.seek(max(0, log.tell() - 16384))
-    messages = [line.removeprefix(RESULT_PREFIX) for line in log.read().decode("utf-8", errors="replace").splitlines()
+    log.seek(max(0, log.tell() - limit))
+    messages = [line.removeprefix(RESULT_PREFIX) for line in log.read(limit).decode("utf-8", errors="replace").splitlines()
                 if line.startswith(RESULT_PREFIX)]
     if len(messages) != 1:
         raise RuntimeError("Desktop Steam helper failed without a valid result. No SteamCMD fallback was attempted")
@@ -221,7 +226,7 @@ def report_listing_cancellation(log, returncode, *, app_id, item_id, listing, re
     result = None
     if returncode == 0:
         try:
-            result = read_helper_result(log)
+            result = read_helper_result(log, require, unrequire)
         except (OSError, RuntimeError, ValueError):
             pass  # No usable receipt; the remote listing may still have changed.
     confirmed = (isinstance(result, dict) and result.get("ok") is True
@@ -337,7 +342,7 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                     report_listing_cancellation(log, process.poll(), app_id=app_id, item_id=item_id,
                                                 listing=listing, require=require, unrequire=unrequire)
                 raise SystemExit(128 + cancelled)
-            result = read_helper_result(log)
+            result = read_helper_result(log, require, unrequire)
             if returncode != 0 or not result.get("ok"):
                 error = result.get("error", "Desktop Steam failed. No SteamCMD fallback was attempted")
                 created = result.get("created_item_id")
