@@ -628,9 +628,10 @@ runpy.run_path(program, run_name="__main__")
             self.assertEqual(refused.returncode, 1)
             self.assertIn("at most 1 MB", refused.stderr)
 
-    def test_listing_cli_interrupt_after_helper_wait_names_item_before_retry(self):
-        # Signal only this isolated CLI after its real helper exits and its receipt is visible.
-        driver = """
+    @staticmethod
+    def listing_interrupt_driver():
+        """Signal only the isolated CLI after its real helper exits and its receipt is visible."""
+        return """
 import runpy, signal, subprocess, sys
 from pathlib import Path
 receipt, stream, program, *args = sys.argv[1:]
@@ -669,6 +670,9 @@ try:
 finally:
     sys.stderr = original_stderr
 """
+
+    def test_listing_cli_interrupt_after_helper_wait_names_item_before_retry(self):
+        driver = self.listing_interrupt_driver()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cache = self.isolated_cli(root)
@@ -724,6 +728,60 @@ finally:
                         self.assertIn("Steam may have applied some or all of the listing changes.", result.stderr)
                         self.assertNotIn(complete, result.stderr)
                     self.assertNotIn("synthetic title canary", result.stdout + result.stderr)
+
+    def test_listing_cli_reads_complete_large_dependency_receipt(self):
+        # Full-width valid IDs cross the old 16 KiB receipt boundary while the
+        # complete CLI invocation stays comfortably within Windows' argv limit.
+        ids = [str(10**19 + index) for index in range(680)]
+        item_id = "1234"
+        cases = (("regular", ["11"], ["19"]), ("large", ids[340:], ids[:340]),
+                 ("interrupted", ids[340:], ids[:340]))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            for label, required, unrequired in cases:
+                with self.subTest(mode=label):
+                    record = root / f"dependencies-{label}"
+                    upload = root / f"upload-{label}"
+                    env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                           "WORKSHOP_TEST_MODE": "0", "WORKSHOP_TEST_APP_ID": "440",
+                           "WORKSHOP_TEST_DEPENDENCY_RECORD": str(record), "WORKSHOP_TEST_RECORD": str(upload)}
+                    args = [str(root / "desktop.py"), "listing", "--app-id", "440", "--item-id", item_id,
+                            "--offline", "--runtime-dir", str(cache)]
+                    for flag, children in (("--require", required), ("--unrequire", unrequired)):
+                        args.extend(token for child in children for token in (flag, child))
+                    receipt = root / f"receipt-{label}"
+                    driver = ["-c", self.listing_interrupt_driver(), str(receipt), "normal"]
+                    interrupted = label == "interrupted"
+                    result = subprocess.run(
+                        [sys.executable, *(driver if interrupted else []), *args],
+                        cwd=root, env=env, capture_output=True, text=True, timeout=15,
+                    )
+                    calls = ([f"remove {item_id} {child}" for child in unrequired]
+                             + [f"add {item_id} {child}" for child in required])
+                    self.assertEqual(record.read_text(encoding="utf-8").splitlines(), calls)
+                    self.assertFalse(upload.exists())
+                    if interrupted:
+                        raw = receipt.read_bytes()
+                        self.assertGreater(len(raw), 16_384)
+                        line, = raw.decode("utf-8").splitlines()
+                        self.assertTrue(line.startswith(desktop.RESULT_PREFIX))
+                        value = json.loads(line.removeprefix(desktop.RESULT_PREFIX))
+                        self.assertTrue(value["ok"])
+                        self.assertEqual((value["require"], value["unrequire"]), (required, unrequired))
+                        self.assertEqual(result.returncode, 130, result.stdout + result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn("Steam confirmed all requested listing changes.", result.stderr)
+                        self.assertIn("Check the item in Steam before retrying.", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stderr, "")
+                        changes = [f"required +{child}" for child in required]
+                        changes += [f"required -{child}" for child in unrequired]
+                        self.assertEqual(
+                            result.stdout, f"Updated Workshop item {item_id}: {', '.join(changes)}. "
+                            "No content was uploaded\n",
+                        )
 
     def test_listing_cli_rejects_empty_preview_without_submission(self):
         with tempfile.TemporaryDirectory() as temporary:

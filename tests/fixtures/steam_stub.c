@@ -88,10 +88,22 @@ API bool SteamAPI_ISteamUGC_SetItemDescription(void *self,uint64_t handle,const 
 API bool SteamAPI_ISteamUGC_SetItemTitle(void *self,uint64_t handle,const char *value) {
     (void)self; (void)handle; titled++; strncpy(title,value,sizeof(title)-1); return mode!=14;
 }
+static void record_dependency(const char *operation, uint64_t parent, uint64_t child) {
+    const char *record = getenv("WORKSHOP_TEST_DEPENDENCY_RECORD");
+    if (record != NULL) {
+        FILE *out = fopen(record, "a");
+        if (out != NULL) {
+            fprintf(out, "%s %llu %llu\n", operation, (unsigned long long)parent, (unsigned long long)child);
+            fclose(out);
+        }
+    }
+}
 API uint64_t SteamAPI_ISteamUGC_AddDependency(void *self,uint64_t parent,uint64_t child) {
+    record_dependency("add", parent, child);
     (void)self; added++; added_child=child; last_parent=parent; last_child=child; last_kind=3412; return mode==15 ? 0 : UINT64_C(55);
 }
 API uint64_t SteamAPI_ISteamUGC_RemoveDependency(void *self,uint64_t parent,uint64_t child) {
+    record_dependency("remove", parent, child);
     (void)self; removed++; removed_child=child; last_parent=parent; last_child=child; last_kind=3413; return mode==15 ? 0 : UINT64_C(56);
 }
 API uint64_t SteamAPI_ISteamUGC_SubmitItemUpdate(void *self,uint64_t handle,const char *value) {
