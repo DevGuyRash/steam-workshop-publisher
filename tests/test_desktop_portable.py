@@ -220,6 +220,21 @@ class PortableCommands(unittest.TestCase):
         self.assertNotIn("_worker", result.stdout)
         self.assertNotIn("==SUPPRESS==", result.stdout)
 
+    def test_listing_cli_rejects_oversized_raw_description_before_runtime(self):
+        description = self.root / "description.txt"
+        cache = self.root / "offline-runtime"
+        for cause, data in (("CRLF fits only after normalization", b"x" * 7999 + b"\r\n"),
+                            ("invalid UTF-8 beyond limit", b"x" * 8001 + b"\xff")):
+            with self.subTest(cause=cause):
+                description.write_bytes(data)
+                result = self.cli("desktop.py", "listing", "--app-id", "440", "--item-id", "1234",
+                                  "--description-file", description, "--offline", "--runtime-dir", cache)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Workshop description exceeds Steam's 8000-byte limit", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(cache.exists(), "An invalid description must not open the runtime")
+
     def test_probe_offline_never_fetches_runtime_or_uploads(self):
         result = self.cli("desktop.py", "probe", "--app-id", "440", "--offline", "--runtime-dir", self.root / "empty")
         self.assertNotEqual(result.returncode, 0)
@@ -570,6 +585,25 @@ runpy.run_path(program, run_name="__main__")
             refused = subprocess.run(args[:-1] + [str(big)], cwd=root, capture_output=True, text=True, timeout=30)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("at most 1 MB", refused.stderr)
+
+    def test_listing_cli_submits_normalized_description_at_raw_byte_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            record = root / "record.txt"
+            description = root / "description.txt"
+            prefix = ("é" * 3998).encode("utf-8")
+            description.write_bytes(prefix + b"\r\nx\r")  # 8000 input bytes
+            args = [sys.executable, str(root / "desktop.py"), "listing", "--app-id", "440", "--item-id", "1234",
+                    "--description-file", str(description), "--offline", "--runtime-dir", str(cache)]
+            result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=30,
+                                    env={**os.environ, "WORKSHOP_TEST_RECORD": str(record)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Updated Workshop item 1234: description. No content was uploaded", result.stdout)
+            # The C stub records the submitted UTF-8 in text mode, including its own final newline.
+            newline = os.linesep.encode("ascii")
+            self.assertEqual(record.read_bytes().partition(b"description=")[2],
+                             prefix + newline + b"x" + newline + newline)
 
     def test_native_create_returns_the_new_item_and_first_update_sets_the_listing(self):
         steam = desktop.Steam(self.library, 440)
