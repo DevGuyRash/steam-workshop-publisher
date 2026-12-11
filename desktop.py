@@ -15,7 +15,9 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from publisher import MAX_PREVIEW_BYTES, listing_description, listing_tags, listing_title, positive_id, release_notes
+from publisher import (
+    MAX_PREVIEW_BYTES, listing_description, listing_tags, listing_title, positive_id, read_description, release_notes,
+)
 from steam_runtime import install, runtime_root
 
 RESULT_PREFIX = "WORKSHOP_DESKTOP_RESULT="
@@ -391,7 +393,7 @@ def main():
         if args.command == "install-runtime":
             print(install(runtime_root(args.runtime_dir)))
         elif args.command == "listing":
-            description = args.description_file.read_text(encoding="utf-8") if args.description_file else None
+            description = read_description(args.description_file)
             if args.title is None and description is None and args.preview is None and not args.require and not args.unrequire:
                 parser.error("listing needs --title, --description-file, --preview, --require or --unrequire")
             result = run(args.app_id, item_id=args.item_id, runtime=args.runtime_dir, offline=args.offline,
