@@ -236,6 +236,17 @@ class PortableCommands(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(cache.exists(), "An invalid description must not open the runtime")
 
+    def test_listing_cli_rejects_empty_preview_before_runtime_setup(self):
+        preview = self.root / "empty preview.png"
+        preview.write_bytes(b"")
+        cache = self.root / "offline-runtime"
+        result = self.cli(ROOT / "desktop.py", "listing", "--app-id", "440", "--item-id", "1234",
+                          "--preview", preview, "--offline", "--runtime-dir", cache, cwd=self.root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("preview image file is empty", result.stderr.lower())
+        self.assertFalse(cache.exists(), "An empty preview must not initialize the runtime")
+
     def test_probe_offline_never_fetches_runtime_or_uploads(self):
         result = self.cli("desktop.py", "probe", "--app-id", "440", "--offline", "--runtime-dir", self.root / "empty")
         self.assertNotEqual(result.returncode, 0)
@@ -616,6 +627,28 @@ runpy.run_path(program, run_name="__main__")
             refused = subprocess.run(args[:-1] + [str(big)], cwd=root, capture_output=True, text=True, timeout=30)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("at most 1 MB", refused.stderr)
+
+    def test_listing_cli_rejects_empty_preview_without_submission(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cache = self.isolated_cli(root)
+            preview = root / "empty preview.png"
+            preview.write_bytes(b"")
+            args = [sys.executable, str(root / "desktop.py"), "listing", "--app-id", "440", "--item-id", "1234",
+                    "--offline", "--runtime-dir", str(cache), "--preview", str(preview)]
+            for label, flags in (("preview only", []), ("with title", ["--title", "Fixture title"])):
+                with self.subTest(label=label):
+                    record = root / f"{label} receipt.txt"
+                    env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                           "WORKSHOP_TEST_RECORD": str(record), "WORKSHOP_TEST_MODE": "0",
+                           "WORKSHOP_TEST_APP_ID": "440"}
+                    result = subprocess.run([*args, *flags], cwd=root, capture_output=True, text=True,
+                                            timeout=30, env=env)
+                    self.assertFalse(record.exists(), f"Native stub submitted an empty preview: {result.stdout}")
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("preview image file is empty", result.stderr.lower())
+                    self.assertEqual(preview.read_bytes(), b"")
 
     def test_listing_cli_submits_normalized_description_at_raw_byte_limit(self):
         with tempfile.TemporaryDirectory() as temporary:
