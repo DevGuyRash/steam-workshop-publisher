@@ -3,7 +3,9 @@ import contextlib
 import io
 import hashlib
 import json
+import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -94,6 +96,57 @@ class ReleaseNotesContract(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "helper sentinel"):
                 desktop.run("108600", notes=notes)
         helper.assert_called_once()
+
+    def test_both_notes_file_entry_points_read_at_most_one_byte_past_limit(self):
+        limit = publisher.MAX_RELEASE_NOTES_BYTES
+        tools = Path(package.__file__).parent
+        for script, arguments in (("folder.py", ["fixture", "--dry-run", "--offline"]),
+                                  ("package.py", ["fixture", "ExampleMod", "0.1.1"])):
+            with self.subTest(script=script):
+                # Too large even before decoding; a bad UTF-8 byte must not hide the size error.
+                stream = io.BytesIO(b"\xff" + b"x" * limit)
+                read = stream.read
+
+                def checked_read(size=-1):
+                    self.assertGreater(size, 0, "notes input requested an unbounded read")
+                    self.assertLessEqual(stream.tell() + size, limit + 1)
+                    return read(size)
+
+                errors = io.StringIO()
+                with (patch.object(Path, "open", return_value=stream),
+                      patch.object(stream, "read", side_effect=checked_read),
+                      patch.object(sys, "argv", [script, *arguments, "--notes-file", "notes.txt"]),
+                      contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as stopped):
+                    runpy.run_path(str(tools / script), run_name="__main__")
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertIn("Release change notes exceed the supported size", errors.getvalue())
+                self.assertTrue(stream.closed)
+
+    def test_notes_file_exact_raw_limit_is_preserved_in_package_and_accepted_by_folder(self):
+        raw = "é".encode() * 32767 + b"\r\n"
+        self.assertEqual(len(raw), publisher.MAX_RELEASE_NOTES_BYTES)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            content = root / "content"
+            content.mkdir()
+            (content / "mod.info").write_bytes(b"fixture")
+            source = root / "notes.txt"
+            source.write_bytes(raw)
+            if os.name == "posix":  # An explicitly chosen external notes file may be a link.
+                alias = root / "notes-link"
+                alias.symlink_to(source.name)
+                source = alias
+            output = root / "release"
+            for script, arguments in (("folder.py", ["--dry-run", "--offline", "--app-id", "440", "--item-id", "1234"]),
+                                      ("package.py", ["ExampleMod", "0.1.1", "--out", str(output)])):
+                with self.subTest(script=script):
+                    result = subprocess.run([sys.executable, str(Path(package.__file__).with_name(script)),
+                                             str(content), *arguments, "--notes-file", str(source)],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((output / "release-notes.txt").read_bytes(), raw)
+            self.assertEqual(json.loads((output / "manifest.json").read_text())["notesSha256"],
+                             hashlib.sha256(raw).hexdigest())
 
     def test_cli_rejects_invalid_notes_without_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -204,11 +204,21 @@ def vdf_string(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
 
 
-def release_notes(data: bytes) -> str:
-    """Validate the shared publisher notes contract, not a Steam API limit."""
+def _decode_release_notes(data: bytes) -> str:
     if len(data) > MAX_RELEASE_NOTES_BYTES:
         raise ValueError("Release change notes exceed the supported size")
-    notes = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return data.decode("utf-8")
+
+
+def read_notes_file(path: Path) -> str:
+    """Bound the input read and preserve original newlines for release artifacts."""
+    with path.open("rb") as stream:
+        return _decode_release_notes(stream.read(MAX_RELEASE_NOTES_BYTES + 1))
+
+
+def release_notes(data: bytes) -> str:
+    """Validate the shared publisher notes contract, not a Steam API limit."""
+    notes = _decode_release_notes(data).replace("\r\n", "\n").replace("\r", "\n")
     vdf_string(notes)
     return notes
 

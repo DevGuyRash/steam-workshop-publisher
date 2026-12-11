@@ -15,7 +15,7 @@ from content_files import check_names, content_name, content_tree, open_regular,
 from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, MEMBER_CHUNK_BYTES,
                        add_backend_arguments, add_description_argument, listing_description, listing_tags,
                        listing_title, positive_id, positive_timeout, publish_content, read_description,
-                       release_notes, workshop_values, workshop_vdf)
+                       read_notes_file, release_notes, workshop_values, workshop_vdf)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -331,7 +331,7 @@ def main() -> None:
     mode.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
-        notes = args.notes_file.read_bytes().decode("utf-8") if args.notes_file else ""
+        notes = read_notes_file(args.notes_file) if args.notes_file else ""
         if args.create:
             if args.app_id is not None or args.item_id is not None or args.description_file:
                 parser.error("--create reads the app, listing and description from workshop.txt")
