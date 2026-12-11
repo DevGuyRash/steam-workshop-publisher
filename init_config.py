@@ -5,6 +5,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 from publisher import DEFAULT_APP_ID, Mod, decode_workshop_configuration, validate_mod
@@ -39,7 +40,11 @@ def initialize(directory: Path, mod_id: str, item_id: str, app_id: str) -> None:
                 return
             # The competing entry disappeared before it could be checked.
             raise ValueError(f"Publishing settings changed during initialization: {path}. Retry after reviewing it.") from None
-    print(f"Created {path}. Commit it to the mod repository's default branch before publishing.")
+    # A valid native path must not turn a completed initialization into an encoding failure.
+    shown = str(path)
+    if encoding := getattr(sys.stdout, "encoding", None):
+        shown = shown.encode(encoding, errors="backslashreplace").decode(encoding)
+    print(f"Created {shown}. Commit it to the mod repository's default branch before publishing.")
 
 
 def check_existing(path: Path, configuration: dict[str, str]) -> bool:

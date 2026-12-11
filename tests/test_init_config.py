@@ -105,6 +105,26 @@ class InitConfigCLI(unittest.TestCase):
         self.assertIn("already match", result.stdout)
         self.assertEqual(self.config.read_bytes(), before)
 
+    def test_non_ascii_repository_path_reports_success_on_redirected_stdout(self):
+        for encoding in ("cp1252", "utf-8"):
+            with self.subTest(encoding=encoding):
+                repo = self.root / f"Mod café (雪) {encoding}"
+                repo.mkdir()
+                config = repo / CONFIG
+                env = {**os.environ, "PYTHONIOENCODING": f"{encoding}:strict"}
+                result = subprocess.run(self.command(repository=repo), capture_output=True,
+                                        encoding=encoding, env=env, timeout=15)
+                self.assertEqual(list(repo.iterdir()), [config])
+                self.assertEqual(json.loads(config.read_text(encoding="utf-8")), {
+                    "mod_id": "ExampleMod", "item_id": "1234",
+                    "archive": "ExampleMod-{version}.zip", "app_id": "108600",
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+                shown = str(config).encode(encoding, errors="backslashreplace").decode(encoding)
+                self.assertEqual(result.stdout,
+                                 f"Created {shown}. Commit it to the mod repository's default branch before publishing.\n")
+
     def test_existing_utf8_bom_config_is_checked_without_rewriting(self):
         settings = {"mod_id": "ExampleMod", "item_id": "1234",
                     "archive": "ExampleMod-{version}.zip", "app_id": "108600"}
