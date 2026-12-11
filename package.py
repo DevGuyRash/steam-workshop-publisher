@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 
 from publisher import (MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES, MEMBER_CHUNK_BYTES, digest,
-                       positive_id, read_notes_file, release_notes, release_version, workshop_metadata)
+                       positive_id, print_status, read_notes_file, release_notes, release_version, workshop_metadata)
 from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
 
 
@@ -281,7 +281,7 @@ def build(content: Path, mod_id: str, version: str, output: Path, notes: str, *,
             report(f"Warning: could not remove package staging directory {stage}. Temporary files may remain.")
     checkpoint()  # Keep a committed package, but honor any signal received during cleanup.
     archive = output / archive.name
-    print(f"Packaged {len(files)} files in {archive}. Attach all three files to GitHub release v{version}.")
+    print_status(f"Packaged {len(files)} files in {archive}. Attach all three files to GitHub release v{version}.")
 
 
 def main() -> None:

@@ -14,7 +14,7 @@ import tempfile
 from content_files import check_names, content_name, content_tree, open_regular, read_regular, regular_stat
 from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, MEMBER_CHUNK_BYTES,
                        add_backend_arguments, add_description_argument, listing_description, listing_tags,
-                       listing_title, positive_id, positive_timeout, publish_content, read_description,
+                       listing_title, positive_id, positive_timeout, print_status, publish_content, read_description,
                        read_notes_file, release_notes, workshop_metadata, workshop_vdf)
 from session import LOCAL_ROOT
 
@@ -54,7 +54,7 @@ class _FolderStage:
 
     @contextmanager
     def handoff(self):
-        print(f"Upload snapshot: {self.path}", flush=True)
+        print_status(f"Upload snapshot: {self.path}", flush=True)
         self.retained = True
         # A backend failure or interruption does not establish whether it handed files to Steam.
         yield
@@ -221,10 +221,10 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
             raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
         preview.write_bytes(preview_bytes)
         listing["preview"] = preview
-        print(f"Validated {count} files for Steam app {app_id}, new Workshop item \"{listing['title']}\"")
+        print_status(f"Validated {count} files for Steam app {app_id}, new Workshop item \"{listing['title']}\"")
         print(f"Content SHA256: {fingerprint}")
-        print(f"Tags: {', '.join(listing['tags']) or 'none'}; visibility: {listing['visibility']}; "
-              f"description: {len(listing['description'].encode('utf-8'))} bytes; preview: {listing['preview'].name}")
+        print_status(f"Tags: {', '.join(listing['tags']) or 'none'}; visibility: {listing['visibility']}; "
+                     f"description: {len(listing['description'].encode('utf-8'))} bytes; preview: {listing['preview'].name}")
         if not publish:
             return None
         from desktop import run
@@ -249,9 +249,9 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
                                f"Do not run --create again. {recovery}") from error
         print(confirmation)
         if wrote_id:
-            print(f"Wrote id={item_id} to {metadata}; later uploads update this item")
+            print_status(f"Wrote id={item_id} to {metadata}; later uploads update this item")
         else:
-            print(f"id={item_id} is already recorded in {metadata}; existing metadata left unchanged")
+            print_status(f"id={item_id} is already recorded in {metadata}; existing metadata left unchanged")
         return item_id
 
 

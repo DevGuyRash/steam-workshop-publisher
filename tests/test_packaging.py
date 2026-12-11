@@ -25,6 +25,28 @@ class PackageMetadata(unittest.TestCase):
             [sys.executable, str(ROOT / "package.py"), str(content), "ExampleMod", "0.1.1",
              "--out", str(output)], capture_output=True, text=True, timeout=10, env=env)
 
+    def test_unicode_output_path_reports_committed_package_on_redirected_stdout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = root / "source"
+            content.mkdir()
+            (content / "fixture.txt").write_bytes(b"payload")
+            for encoding in ("cp1252", "utf-8"):
+                with self.subTest(encoding=encoding):
+                    output = root / f"Mod café (雪) {encoding}"
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "package.py"), str(content), "ExampleMod", "0.1.1",
+                         "--out", str(output)], capture_output=True, encoding=encoding, timeout=10,
+                        env={**os.environ, "PYTHONIOENCODING": f"{encoding}:strict"})
+                    archive = output / "ExampleMod-0.1.1.zip"
+                    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["archiveSha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
+                    self.assertEqual((output / "release-notes.txt").read_bytes(), b"Release v0.1.1\n")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    shown = str(archive).encode(encoding, "backslashreplace").decode(encoding)
+                    self.assertIn(f"Packaged 1 files in {shown}.", result.stdout)
+
     def test_workshop_root_requires_explicit_contents_without_staging_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
