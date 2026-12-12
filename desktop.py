@@ -15,8 +15,10 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from content_files import read_regular
 from publisher import (
     MAX_PREVIEW_BYTES, listing_description, listing_tags, listing_title, positive_id, read_description, release_notes,
+    write_diagnostic,
 )
 from steam_runtime import install, runtime_root
 
@@ -222,44 +224,73 @@ def read_helper_result(log, require, unrequire):
     return json.loads(messages[0])
 
 
+def optional_helper_result(log, require=(), unrequire=()):
+    """Recovery must survive a killed worker, a partial result, or an unreadable log."""
+    try:
+        result = read_helper_result(log, require, unrequire)
+    except (OSError, RuntimeError, ValueError, RecursionError):
+        return {}
+    return result if isinstance(result, dict) else {}
+
+
 def report_listing_cancellation(log, returncode, *, app_id, item_id, listing, require, unrequire):
-    result = None
-    if returncode == 0:
-        try:
-            result = read_helper_result(log, require, unrequire)
-        except (OSError, RuntimeError, ValueError):
-            pass  # No usable receipt; the remote listing may still have changed.
-    confirmed = (isinstance(result, dict) and result.get("ok") is True
+    result = optional_helper_result(log, require, unrequire) if returncode == 0 else {}
+    confirmed = (result.get("ok") is True
                  and result.get("backend") == "desktop" and result.get("app_id") == app_id
                  and result.get("item_id") == item_id and result.get("uploaded") is False
                  and result.get("listing") is listing and result.get("require") == require
                  and result.get("unrequire") == unrequire)
     status = ("Steam confirmed all requested listing changes." if confirmed
               else "Steam may have applied some or all of the listing changes.")
-    stderr = sys.stderr
-    if stderr is None:
-        return
-    message = f"Workshop item {item_id} listing interrupted. {status} Check the item in Steam before retrying.\n"
+    write_diagnostic(f"Workshop item {item_id} listing interrupted. {status} Check the item in Steam before retrying.")
+
+
+def creation_marker(app_id: str, item_id: str) -> bytes:
+    return json.dumps({"app_id": app_id, "item_id": item_id}).encode("ascii")
+
+
+def creation_outcome(log, returncode, receipt: Path, app_id: str):
+    """The ID is known before the upload starts. Only a matching final result confirms the upload."""
+    result = optional_helper_result(log)
+    complete = (returncode == 0 and result.get("ok") is True and result.get("backend") == "desktop"
+                and result.get("app_id") == app_id and result.get("uploaded") is True
+                and result.get("listing") is True and result.get("require") == [] and result.get("unrequire") == [])
+    created = None
     try:
-        try:
-            descriptor = stderr.fileno()
-        except (AttributeError, OSError, ValueError):
-            stderr.write(message)
-            flush = getattr(stderr, "flush", None)
-            if callable(flush):
-                flush()
-        else:
-            # A failed buffered write could be retried on exit and replace the signal status.
-            os.write(descriptor, message.encode(getattr(stderr, "encoding", None) or "ascii", errors="replace"))
+        raw = read_regular(receipt, 128)
+        marker = json.loads(raw)
+        if isinstance(marker, dict) and raw == creation_marker(app_id, marker.get("item_id")):
+            created = positive_id(marker.get("item_id"), 64, "Created item")
     except (OSError, ValueError):
-        pass  # An unavailable diagnostic stream must not replace the signal status.
+        pass  # The worker may have stopped before it could record the ID.
+    if not created and (complete or result.get("ok") is False):
+        # The terminal result may be all we have, e.g. if writing the marker failed.
+        try:
+            created = positive_id(result.get("item_id" if complete else "created_item_id"), 64, "Created item")
+        except ValueError:
+            pass
+    confirmed = complete and created and result.get("item_id") == created
+    failure = None
+    if not confirmed:
+        failure = (result.get("error") if result.get("ok") is False else None) or (
+            "Desktop Steam helper exited without a matching result.")
+
+    if created:
+        status = "Steam confirmed its first update." if confirmed else "Its first update was not confirmed."
+        recovery = (f"Workshop item {created} was created. {status} Check it in Steam and review workshop.txt. "
+                    f"Set exactly one id={created} for this item. Publish future updates without --create "
+                    "instead of creating another.")
+    else:
+        recovery = ("No new Workshop item ID was confirmed. Steam may still have created an item. "
+                    "Check the account's Workshop items before trying --create again.")
+    return result, failure, recovery
 
 
 def run(app_id: str, *, content: Path | None = None, item_id: str | None = None, notes: str = "",
         runtime: Path | None = None, offline: bool = False, timeout: float = 180, description: str | None = None,
         title: str | None = None, require: tuple[str, ...] = (), unrequire: tuple[str, ...] = (),
         create: bool = False, tags: list[str] | None = None, visibility: str | None = None,
-        preview: Path | None = None) -> dict:
+        preview: Path | None = None, creation_receipt: Path | None = None) -> dict:
     app_id = positive_id(app_id, 32, "Steam application")
     if create:
         if item_id is not None or require or unrequire:
@@ -307,10 +338,15 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
             work = Path(temporary)
             (work / "steam_appid.txt").write_text(app_id, encoding="ascii")
             request = work / "request.json"
+            if create:
+                creation_receipt = (creation_receipt or work / "created-item.json").absolute()
+                if os.path.lexists(creation_receipt):
+                    raise ValueError("A creation receipt already exists; check the Workshop item before retrying")
             request.write_text(json.dumps({"app_id": app_id, "item_id": item_id,
                 "content": str(content) if content is not None else None, "notes": notes, "timeout": timeout,
                 "description": description, "title": title, "require": require, "unrequire": unrequire,
                 "create": create, "tags": tags, "visibility": visibility,
+                "creation_receipt": str(creation_receipt) if create else None,
                 "preview": str(preview) if preview is not None else None}), encoding="utf-8")
             env = {key: value for key, value in os.environ.items() if key not in {
                 "GH_TOKEN", "GITHUB_TOKEN", "SOURCE_RELEASES_TOKEN", "STEAM_SESSION_KEY", "STEAM_USERNAME",
@@ -326,18 +362,36 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                     process.wait()
                 cleanup.callback(reap_helper)
                 # Creating waits for two Steam results: the new item, then its first update.
+                timed_out = False
                 deadline = time.monotonic() + timeout * (2 if create else 1) + 5
                 while cancelled is None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise RuntimeError("Desktop Steam helper timed out; inspect the existing item before retrying an upload")
+                        timed_out = True
+                        break
                     try:
                         returncode = process.wait(timeout=min(remaining, 0.1))
                         break
                     except subprocess.TimeoutExpired:
                         continue
+                if create:
+                    cleanup.close()  # No more writes to either receipt, even on cancellation or timeout.
+                    result, failure, recovery = creation_outcome(log, process.poll(), creation_receipt, app_id)
+                    # A signal can also arrive while reading the final receipt.
+                    if cancelled is not None:
+                        write_diagnostic(f"Workshop creation interrupted. {recovery}")
+                        raise SystemExit(128 + cancelled)
+                    if timed_out:
+                        failure = "Desktop Steam helper timed out."
+                    if failure:
+                        raise RuntimeError(f"{failure}\n{recovery}")
+                    return result
+                if timed_out:
+                    raise RuntimeError("Desktop Steam helper timed out; inspect the existing item before retrying an upload")
             if cancelled is not None:
-                if process is not None and not create and content is None and (listing or require or unrequire):
+                if create:
+                    write_diagnostic("Workshop creation interrupted before the helper started. No request was sent.")
+                elif process is not None and content is None and (listing or require or unrequire):
                     cleanup.close()  # Inspect the receipt only once the helper can no longer write it.
                     report_listing_cancellation(log, process.poll(), app_id=app_id, item_id=item_id,
                                                 listing=listing, require=require, unrequire=unrequire)
@@ -345,10 +399,6 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
             result = read_helper_result(log, require, unrequire)
             if returncode != 0 or not result.get("ok"):
                 error = result.get("error", "Desktop Steam failed. No SteamCMD fallback was attempted")
-                created = result.get("created_item_id")
-                if created:
-                    raise RuntimeError(f"Workshop item {created} was created, but its first update was not confirmed: {error}. "
-                                       f"Check it in Steam, then publish to item {created} instead of creating another")
                 if require or unrequire:
                     labels = [label for label, _, _ in planned_changes(content, title, description, require, unrequire, preview)]
                     count = result.get("confirmed_changes")
@@ -381,6 +431,10 @@ def worker(request: Path, runtime: Path):
         changes = {"require": data.get("require") or [], "unrequire": data.get("unrequire") or []}
         if data.get("create"):
             created = steam.create(app_id, data["timeout"])
+            # Separate from native output, the content being uploaded and the author's workshop.txt.
+            # Close before starting the upload so the parent can recover the ID even if it has to kill us.
+            with Path(data["creation_receipt"]).open("xb") as marker:
+                marker.write(creation_marker(str(app_id), str(created)))
             steam.upload(app_id, created, Path(content), data["notes"], data["timeout"], description, title,
                          data["tags"], data["visibility"], Path(data["preview"]) if data.get("preview") else None)
             result = {"ok": True, "backend": "desktop", "app_id": str(app_id), "uploaded": True, "listing": True,

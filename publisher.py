@@ -40,6 +40,27 @@ def print_status(message: str, *, flush: bool = False) -> None:
     print(message, flush=flush)
 
 
+def write_diagnostic(message: str) -> None:
+    """A missing or broken stderr must not turn cancellation into another exit status."""
+    stderr = sys.stderr
+    if stderr is None:
+        return
+    message += "\n"
+    try:
+        try:
+            descriptor = stderr.fileno()
+        except (AttributeError, OSError, ValueError):
+            stderr.write(message)
+            flush = getattr(stderr, "flush", None)
+            if callable(flush):
+                flush()
+        else:
+            # A failed buffered write could be retried on exit and replace the signal status.
+            os.write(descriptor, message.encode(getattr(stderr, "encoding", None) or "ascii", errors="backslashreplace"))
+    except (OSError, ValueError):
+        pass  # An unavailable diagnostic stream must not replace the signal status.
+
+
 @dataclass(frozen=True)
 class Mod:
     source: str

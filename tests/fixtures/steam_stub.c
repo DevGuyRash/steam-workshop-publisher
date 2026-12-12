@@ -120,7 +120,8 @@ API uint64_t SteamAPI_ISteamUGC_SubmitItemUpdate(void *self,uint64_t handle,cons
 }
 API void SteamAPI_RunCallbacks(void) { callbacks++; }
 API bool SteamAPI_ISteamUtils_IsAPICallCompleted(void *self,uint64_t call,bool *failed) {
-    (void)self; (void)call; *failed=false; return mode!=10 && mode!=11;
+    /* Mode 20 returns the new ID, then leaves only the submitted update pending for cancellation. */
+    (void)self; *failed=false; return mode!=10 && mode!=11 && !(mode==20 && call==UINT64_C(9876543212346));
 }
 API bool SteamAPI_ISteamUtils_GetAPICallResult(void *self,uint64_t call,void *buffer,int size,int expected,bool *failed) {
     (void)self; (void)call;
