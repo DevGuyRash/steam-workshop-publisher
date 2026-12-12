@@ -1,10 +1,11 @@
 """Validate or publish an existing Workshop content folder without a registry."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -112,17 +113,37 @@ VISIBILITY_NAMES = {"public": "public", "friends": "friends", "friendsonly": "fr
 
 def new_item_listing(path: Path) -> tuple[Path, dict]:
     """Read a Zomboid Workshop folder that has no item yet: its content and the listing for the new item."""
+    root, _, listing = _read_new_item(path)
+    return root, listing
+
+
+def _same_folder(root: Path, identity: os.stat_result, *, staging: bool = False) -> bool:
+    try:
+        current = regular_stat(root)
+        if not os.path.samestat(identity, current):
+            return False
+        # On POSIX a directory exchanged and restored while staging can have the same
+        # inode but a different change time. Later editor saves remain supported.
+        return not staging or current.st_ctime_ns == identity.st_ctime_ns
+    except (OSError, ValueError):
+        return False
+
+
+def _read_new_item(path: Path) -> tuple[Path, os.stat_result, dict]:
     path = path.expanduser()
     if path.is_symlink() or not path.is_dir():
         raise ValueError("Choose a Project Zomboid Workshop folder")
-    regular_stat(path)
+    # Pin before any metadata read: the package can be renamed while reading the listing.
+    identity = regular_stat(path)
     path = path.resolve()
     metadata = path / "workshop.txt"
     if not (path / "Contents").is_dir() or not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size > 65536:
         raise ValueError("Creating an item needs a Project Zomboid Workshop folder with Contents and workshop.txt")
     regular_stat(metadata)
     _, _, values = workshop_metadata(metadata.read_text(encoding="utf-8"))
-    return path, new_item_listing_fields(values, path / "preview.png")
+    if not _same_folder(path, identity):
+        raise ValueError("Workshop folder changed while reading the listing")
+    return path, identity, new_item_listing_fields(values, path / "preview.png")
 
 
 def new_item_listing_fields(values: dict[str, list[str]], preview: Path) -> dict:
@@ -153,11 +174,21 @@ class _ItemIDConflict(ValueError):
     """The reread Workshop metadata already contains conflicting IDs."""
 
 
-def record_item_id(metadata: Path, item_id: str) -> bool:
+class _FolderChanged(ValueError):
+    """The original package no longer occupies the requested path."""
+
+
+def record_item_id(metadata: Path, item_id: str, *, folder_identity: os.stat_result | None = None) -> bool:
     """Record a confirmed ID if not already saved, returning whether the file changed."""
+    def check_origin():
+        if folder_identity is not None and not _same_folder(metadata.parent, folder_identity):
+            raise _FolderChanged("original Workshop folder moved or became unavailable")
+
+    check_origin()
     with metadata.open(encoding="utf-8", newline="") as original:
         text = original.read()
         mode = stat.S_IMODE(os.fstat(original.fileno()).st_mode)
+    check_origin()
     # The user can save workshop.txt while Steam is replying. Honor any ID already
     # visible on this read; the later replace is not a compare-and-swap.
     bom, body, values = workshop_metadata(text)
@@ -191,6 +222,7 @@ def record_item_id(metadata: Path, item_id: str) -> bool:
             target.writelines(lines)
         if os.name == "posix":
             temporary.chmod(mode)
+        check_origin()
         os.replace(temporary, metadata)
         temporary = None
     finally:
@@ -202,6 +234,112 @@ def record_item_id(metadata: Path, item_id: str) -> bool:
     return True
 
 
+def _prior_attempt(observed: dict, directory_claim: Path | None, uploads: Path) -> str:
+    """A partial confirmation must not hide the snapshot or imply success."""
+    attempts = [re.fullmatch(rb"(workshop-create-[a-z0-9_]+)\n(.*)", raw, re.DOTALL)
+                for raw in observed.values()]
+    if not attempts or not all(attempts):
+        return "No consistent recovery record. Do not infer an ID from the path. "
+    if len({attempt[1] for attempt in attempts}) != 1:
+        return "The path and directory reservations disagree. Do not assign an ID from either record. "
+    snapshot = uploads / attempts[0][1].decode("ascii")
+    confirmed = re.fullmatch(rb"confirmed=([1-9][0-9]{0,19})\n", attempts[0][2])
+    if confirmed and len(set(observed.values())) == 1:
+        if directory_claim not in observed:
+            return "A prior upload to this path is unresolved locally. Do not infer an ID from the path. "
+        try:
+            item = positive_id(confirmed[1].decode("ascii"), 64, "The new Workshop item")
+            return f"For the prior attempt, Steam confirmed item {item} and its first update. "
+        except ValueError:
+            pass
+    return (f"Check the prior attempt's upload snapshot at {snapshot}. Its created-item.json can confirm "
+            "creation only, not the first update; a missing ID does not rule out creation. ")
+
+
+def _pending_message(root: Path, claims: list[Path], directory_claim: Path | None, uploads: Path) -> str:
+    """A previous attempt is not proof of a match to the package now at this path."""
+    observed = {}
+    for claim in claims:
+        try:
+            observed[claim] = read_regular(claim, 256)
+        except FileNotFoundError:
+            continue  # Never launch on this attempt, even if the writer just finished.
+        except (OSError, ValueError):
+            observed[claim] = b""
+    detail = _prior_attempt(observed, directory_claim, uploads)
+    return (f"First publication in progress or unresolved for {root}. No new request was sent. "
+            f"{detail}Wait for the original publisher. Verify the original package and the account's Workshop "
+            "items before editing workshop.txt. Update only a verified match without --create. "
+            f"Keep the reservations until resolved: {', '.join(map(str, observed or claims))}")
+
+
+@contextmanager
+def _first_publication(root: Path, identity: os.stat_result, listing: dict, stage: _FolderStage):
+    """An exclusive local intent, not a process lock: an interrupted request can outlive the process."""
+    from desktop import run
+
+    uploads = stage.path.parent
+    directory = uploads.parent / "first-publications"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    regular_stat(directory)
+    # Resolve spellings and the directory itself. POSIX normcase does not fold names on
+    # case-insensitive volumes. A path record also protects a package rebuilt in place.
+    keys = [os.fsencode(os.path.normcase(root))]
+    if identity.st_ino:
+        keys.append(f"directory\0{identity.st_dev}:{identity.st_ino}".encode("ascii"))
+    claims = [directory / hashlib.sha256(key).hexdigest() for key in keys]
+    records = {}
+    pending = False
+
+    def not_started():
+        # Only desktop can establish that it never attempted to launch its helper.
+        nonlocal pending
+        pending = False
+
+    def dispatch(app_id, **options):
+        nonlocal pending
+        # A winner can finish between initial validation and staging, or the path can change hands.
+        if not _same_folder(root, identity):
+            raise ValueError("Workshop folder changed before the first publication")
+        current_root, current_listing = new_item_listing(root)
+        if current_root != root or not _same_folder(root, identity, staging=True) or current_listing != listing:
+            raise ValueError("Workshop folder or listing changed while preparing the first publication")
+        pending = True
+        return run(app_id, on_create_not_started=not_started, **options)
+
+    def note(value: str):
+        line = (value + "\n").encode("ascii")
+        for record in records.values():
+            if record.write(line) != len(line):
+                raise OSError("Short write to first-publication reservation")
+
+    try:
+        with ExitStack() as opened:
+            for claim in claims:
+                try:
+                    record = claim.open("xb", buffering=0)
+                except FileExistsError as error:
+                    remaining = [key for key in claims if key not in records]
+                    folder_claim = claims[-1] if identity.st_ino else None
+                    raise RuntimeError(_pending_message(root, remaining, folder_claim, uploads)) from error
+                records[claim] = opened.enter_context(record)
+            note(stage.path.name)
+            yield dispatch, note
+            pending = False  # Only after the confirmed ID is in workshop.txt.
+    finally:
+        if pending:
+            write_diagnostic(f"First publication for {root} needs local review. Reservations kept at "
+                             f"{', '.join(map(str, records))}. Do not repeat --create before checking "
+                             "Steam and the original publisher.")
+        else:
+            stage.retained = False
+            for claim in records:  # Only files this invocation created, even on partial acquisition.
+                try:
+                    claim.unlink()
+                except OSError as error:
+                    write_diagnostic(f"Warning: could not clear first-publication reservation {claim}: {error}")
+
+
 def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None = None, runtime_dir: Path | None = None,
                   offline: bool = False, timeout: float = 180) -> str | None:
     """Create a new Workshop item from a Zomboid Workshop folder: listing, preview and content in its first update."""
@@ -210,7 +348,7 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
     backend = backend if backend is not None else os.environ.get("WORKSHOP_BACKEND", "auto")
     if backend not in {"auto", "desktop"}:
         raise ValueError("Creating an item uses the desktop Steam session; select --backend desktop")
-    root, listing = new_item_listing(path)
+    root, identity, listing = _read_new_item(path)
     app_id = DEFAULT_APP_ID
     with _FolderStage(publish, creating=True) as stage:
         content = stage.path / "Contents"
@@ -222,33 +360,47 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         if len(preview_bytes) > MAX_PREVIEW_BYTES:
             raise ValueError("Creating an item needs a preview.png of at most 1 MB next to workshop.txt")
         preview.write_bytes(preview_bytes)
-        listing["preview"] = preview
+        if not _same_folder(root, identity, staging=True):
+            raise ValueError("Workshop folder changed while preparing the first publication")
         print_status(f"Validated {count} files for Steam app {app_id}, new Workshop item \"{listing['title']}\"")
         print(f"Content SHA256: {fingerprint}")
         print_status(f"Tags: {', '.join(listing['tags']) or 'none'}; visibility: {listing['visibility']}; "
                      f"description: {len(listing['description'].encode('utf-8'))} bytes; preview: {listing['preview'].name}")
         if not publish:
             return None
-        from desktop import run
-        print("Using the existing desktop Steam session; no separate login or SteamCMD fallback.", flush=True)
-        with stage.handoff():
-            result = run(app_id, content=content, notes=notes, runtime=runtime_dir, offline=offline,
-                         timeout=timeout, create=True, creation_receipt=stage.creation_receipt, **listing)
-            item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
-        metadata = root / "workshop.txt"
-        confirmation = (f"Created Workshop item {item_id} and published its content: "
-                        f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
-        try:
-            wrote_id = record_item_id(metadata, item_id)
-        except (OSError, UnicodeError, _ItemIDConflict) as error:
-            if isinstance(error, _ItemIDConflict):
-                recovery = ("Review the existing id= entries. To use the newly created item, "
-                            f"set exactly one id={item_id} in {metadata}, then publish without --create.")
-            else:
-                recovery = (f"Add id={item_id} to {metadata}, "
-                            "then publish without --create to update the existing item.")
-            raise RuntimeError(f"{confirmation}\nCould not record id={item_id} in {metadata}: {error}\n"
-                               f"Do not run --create again. {recovery}") from error
+        with _first_publication(root, identity, listing, stage) as (dispatch, note):
+            print("Using the existing desktop Steam session; no separate login or SteamCMD fallback.", flush=True)
+            with stage.handoff():
+                result = dispatch(app_id, content=content, notes=notes, runtime=runtime_dir, offline=offline,
+                                  timeout=timeout, create=True, creation_receipt=stage.creation_receipt,
+                                  **dict(listing, preview=preview))
+                item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
+                # Only a matching final response confirms the update, not created-item.json.
+                try:
+                    note(f"confirmed={item_id}")
+                    recorded = True
+                except OSError as error:
+                    recorded = False
+                    write_diagnostic(f"Warning: could not record the confirmed first update for {item_id}: {error}")
+            stage.retained = not recorded  # Keep the helper receipt if both local writes fail.
+            metadata = root / "workshop.txt"
+            confirmation = (f"Created Workshop item {item_id} and published its content: "
+                            f"https://steamcommunity.com/sharedfiles/filedetails/?id={item_id}")
+            try:
+                wrote_id = record_item_id(metadata, item_id, folder_identity=identity)
+            except (OSError, UnicodeError, _ItemIDConflict, _FolderChanged) as error:
+                if isinstance(error, _FolderChanged) or not _same_folder(root, identity):
+                    raise RuntimeError(f"{confirmation}\nThe original Workshop folder at {root} changed or is unavailable. "
+                                       f"Did not write id={item_id}. Do not assign it to a replacement. "
+                                       "Verify the original package before updating without --create.") from error
+                if isinstance(error, _ItemIDConflict):
+                    recovery = ("Review the existing id= entries and the actual Workshop items. "
+                                "Update only the verified match without --create.")
+                else:
+                    recovery = (f"Only after verifying the original package and Workshop item: Add id={item_id} "
+                                f"to {metadata}, then publish without --create to update the existing item.")
+                raise RuntimeError(f"{confirmation}\nCould not record id={item_id} in {metadata}: {error}\n"
+                                   f"Do not run --create again. {recovery}") from error
         print(confirmation)
         if wrote_id:
             print_status(f"Wrote id={item_id} to {metadata}; later uploads update this item")

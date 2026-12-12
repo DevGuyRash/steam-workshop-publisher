@@ -1,6 +1,7 @@
 """Use the currently signed-in Steam desktop client. Never sign in or start Steam."""
 
 import argparse
+from collections.abc import Callable
 from contextlib import ExitStack
 import ctypes as C
 import json
@@ -277,9 +278,9 @@ def creation_outcome(log, returncode, receipt: Path, app_id: str):
 
     if created:
         status = "Steam confirmed its first update." if confirmed else "Its first update was not confirmed."
-        recovery = (f"Workshop item {created} was created. {status} Check it in Steam and review workshop.txt. "
-                    f"Set exactly one id={created} for this item. Publish future updates without --create "
-                    "instead of creating another.")
+        recovery = (f"Workshop item {created} was created. {status} Reference for this attempt: id={created}. "
+                    "Verify the original package and item in Steam before editing workshop.txt. "
+                    "Update only a verified match without --create instead of creating another.")
     else:
         recovery = ("No new Workshop item ID was confirmed. Steam may still have created an item. "
                     "Check the account's Workshop items before trying --create again.")
@@ -290,40 +291,9 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
         runtime: Path | None = None, offline: bool = False, timeout: float = 180, description: str | None = None,
         title: str | None = None, require: tuple[str, ...] = (), unrequire: tuple[str, ...] = (),
         create: bool = False, tags: list[str] | None = None, visibility: str | None = None,
-        preview: Path | None = None, creation_receipt: Path | None = None) -> dict:
-    app_id = positive_id(app_id, 32, "Steam application")
-    if create:
-        if item_id is not None or require or unrequire:
-            raise ValueError("Creating an item takes no existing item ID or required-item changes")
-        if content is None or title is None or description is None:
-            raise ValueError("Creating an item needs content, a title and a description")
-        tags = listing_tags(tags or [])
-        if visibility not in VISIBILITY:
-            raise ValueError("Visibility must be public, friends, private or unlisted")
-        if preview is not None:
-            preview = checked_preview(preview)
-    elif tags is not None or visibility is not None:
-        raise ValueError("Tags and visibility are set only when creating an item")
-    if preview is not None and not create:
-        preview = checked_preview(preview)
-    if title is not None:
-        title = listing_title(title)
-    require = [positive_id(child, 64, "Required items") for child in require]
-    unrequire = [positive_id(child, 64, "Required items") for child in unrequire]
-    if set(require) & set(unrequire):
-        raise ValueError("An item cannot be both added and removed as required")
-    listing = title is not None or description is not None or preview is not None
-    if not create and (content is not None or listing or require or unrequire):
-        item_id = positive_id(item_id, 64, "Workshop updates")
-    if content is not None:
-        content = content.resolve(strict=True)
-        if not content.is_dir():
-            raise ValueError("Choose an existing content directory")
-    notes = release_notes(notes.encode("utf-8"))
-    if description is not None:
-        description = listing_description(description.encode("utf-8"))
-    root = runtime_root(runtime)
-    install(root, offline=offline)
+        preview: Path | None = None, creation_receipt: Path | None = None,
+        on_create_not_started: Callable[[], None] | None = None) -> dict:
+    launch_attempted = False
     cancelled = None
     previous, process = {}, None
 
@@ -332,6 +302,39 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
         cancelled = cancelled or signum
 
     try:
+        app_id = positive_id(app_id, 32, "Steam application")
+        if create:
+            if item_id is not None or require or unrequire:
+                raise ValueError("Creating an item takes no existing item ID or required-item changes")
+            if content is None or title is None or description is None:
+                raise ValueError("Creating an item needs content, a title and a description")
+            tags = listing_tags(tags or [])
+            if visibility not in VISIBILITY:
+                raise ValueError("Visibility must be public, friends, private or unlisted")
+            if preview is not None:
+                preview = checked_preview(preview)
+        elif tags is not None or visibility is not None:
+            raise ValueError("Tags and visibility are set only when creating an item")
+        if preview is not None and not create:
+            preview = checked_preview(preview)
+        if title is not None:
+            title = listing_title(title)
+        require = [positive_id(child, 64, "Required items") for child in require]
+        unrequire = [positive_id(child, 64, "Required items") for child in unrequire]
+        if set(require) & set(unrequire):
+            raise ValueError("An item cannot be both added and removed as required")
+        listing = title is not None or description is not None or preview is not None
+        if not create and (content is not None or listing or require or unrequire):
+            item_id = positive_id(item_id, 64, "Workshop updates")
+        if content is not None:
+            content = content.resolve(strict=True)
+            if not content.is_dir():
+                raise ValueError("Choose an existing content directory")
+        notes = release_notes(notes.encode("utf-8"))
+        if description is not None:
+            description = listing_description(description.encode("utf-8"))
+        root = runtime_root(runtime)
+        install(root, offline=offline)
         for signum in (signal.SIGINT, signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, "SIGHUP") else [])):
             previous[signum] = signal.signal(signum, cancel)
         with tempfile.TemporaryDirectory(prefix="workshop-desktop-") as temporary, tempfile.TemporaryFile() as log, ExitStack() as cleanup:
@@ -353,9 +356,12 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
                 "STEAM_CONFIG_VDF", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"}}
             env.update(SteamAppId=app_id, SteamGameId=app_id)
             if cancelled is None:
-                process = subprocess.Popen([sys.executable, "-I", "-S", str(Path(__file__).resolve()), "_worker",
-                    "--request", str(request), "--runtime-dir", str(root)], cwd=work, env=env,
-                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                command = [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "_worker",
+                           "--request", str(request), "--runtime-dir", str(root)]
+                # From this point on, even a failed launch may have reached the helper.
+                launch_attempted = True
+                process = subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=subprocess.STDOUT)
                 def reap_helper():
                     if process.poll() is None:
                         process.kill()
@@ -417,6 +423,8 @@ def run(app_id: str, *, content: Path | None = None, item_id: str | None = None,
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+        if create and not launch_attempted and on_create_not_started is not None:
+            on_create_not_started()
 
 
 def worker(request: Path, runtime: Path):

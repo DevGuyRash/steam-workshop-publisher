@@ -295,6 +295,11 @@ print('Success. Published item 1234.')
         self.assertEqual(list(self.uploads.iterdir()), [])
 
     def prepare_new_item(self):
+        # Independent subtests are distinct initial uploads, not retries of an unresolved one.
+        self.workshop = Path(tempfile.mkdtemp(dir=self.root))
+        self.content = self.workshop / "Contents"
+        self.content.mkdir()
+        (self.content / "example.lua").write_bytes(b"return 42\n")
         metadata = self.workshop / "workshop.txt"
         metadata.write_bytes(b"version=1\ntitle=Example\ndescription=Fixture\nvisibility=private\n")
         preview = self.workshop / "preview.png"
@@ -471,13 +476,11 @@ print('Success. Published item 1234.')
         self.assertEqual((stage / "Contents" / "example.lua").read_bytes(), b"return 42\n")
 
     def test_create_uncertain_handoff_retains_frozen_content_and_preview(self):
-        metadata, preview = self.prepare_new_item()
-        example = self.content / "example.lua"
-        before = metadata.read_bytes()
         for failure, status in ((RuntimeError("No confirmation"), 1), (SystemExit(143), 143)):
             with self.subTest(status=status):
-                example.write_bytes(b"return 42\n")
-                preview.write_bytes(b"\x89PNG original preview")
+                metadata, preview = self.prepare_new_item()
+                example = self.content / "example.lua"
+                before = metadata.read_bytes()
                 output, diagnostics = io.StringIO(), io.StringIO()
 
                 def fail(_app_id, **kwargs):
