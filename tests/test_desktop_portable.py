@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -629,7 +631,7 @@ runpy.run_path(program, run_name="__main__")
             self.assertIn("at most 1 MB", refused.stderr)
 
     @staticmethod
-    def listing_interrupt_driver():
+    def interrupt_after_wait():
         """Signal only the isolated CLI after its real helper exits and its receipt is visible."""
         return """
 import runpy, signal, subprocess, sys
@@ -660,7 +662,14 @@ class InterruptAfterWait(subprocess.Popen):
             self.log.seek(position)
             if stream == "write-only":
                 sys.stderr = WriteOnlyStderr()
-            signal.raise_signal(signal.SIGINT)
+            if stream == "signal-on-read":
+                read = self.log.read
+                def interrupt_read(*args):
+                    signal.raise_signal(signal.SIGINT)
+                    return read(*args)
+                self.log.read = interrupt_read
+            else:
+                signal.raise_signal(signal.SIGINT)
         return status
 
 subprocess.Popen = InterruptAfterWait
@@ -671,8 +680,99 @@ finally:
     sys.stderr = original_stderr
 """
 
+    def interrupted_cli(self, root, env, receipt, stream, args):
+        stderr = subprocess.PIPE
+        if stream == "closed":
+            # A broken descriptor also exercises CPython's final stream flush.
+            read_end, stderr = os.pipe()
+            os.close(read_end)
+        try:
+            return subprocess.run([sys.executable, "-c", self.interrupt_after_wait(), str(receipt), stream, *args],
+                                  cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=15)
+        finally:
+            if stream == "closed":
+                os.close(stderr)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal delivery")
+    def test_folder_create_signal_during_first_update_keeps_id_and_snapshot_not_metadata(self):
+        item = "4242424242424"
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                cache = self.isolated_cli(root)
+                workshop = self.zomboid_folder(root)
+                before = (workshop / "workshop.txt").read_bytes()
+                record = root / "submitted"
+                env = {**os.environ, "HOME": str(root), "TMPDIR": str(root),
+                       "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_MODE": "20",
+                       "WORKSHOP_TEST_RECORD": str(record)}
+                args = [sys.executable, str(root / "folder.py"), str(workshop), "--create", "--publish",
+                        "--backend", "desktop", "--offline", "--runtime-dir", str(cache), "--timeout", "15"]
+                with subprocess.Popen(args, cwd=root, env=env, text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                    try:
+                        deadline = time.monotonic() + 8
+                        while child.poll() is None and time.monotonic() < deadline:
+                            if record.exists() and b"\ndescription=" in record.read_bytes():
+                                break
+                            time.sleep(.01)
+                        submitted = dict(line.split("=", 1) for line in record.read_text(encoding="utf-8").splitlines()
+                                         if "=" in line)
+                        self.assertEqual((submitted["created"], submitted["submits"], submitted["item"]), ("1", "1", item))
+                        child.send_signal(sig)
+                        out, err = child.communicate(timeout=8)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.communicate()
+                self.assertEqual(child.returncode, 128 + sig, out + err)
+                self.assertIn(f"Workshop item {item} was created", err)
+                self.assertIn("first update was not confirmed", err)
+                self.assertIn(f"id={item}", err)
+                self.assertIn("without --create", err)
+                self.assertNotIn("published its content", out + err)
+                self.assertEqual((workshop / "workshop.txt").read_bytes(), before)
+                self.assertFalse(list(root.glob("workshop-desktop-*")))
+                stage = Path(submitted["content"]).parent
+                self.assertIn(f"Upload snapshot retained at {stage}", err)
+                self.assertEqual((stage / "preview.png").read_bytes(), b"\x89PNG fixture")
+                self.assertEqual((stage / "Contents/mods/Example/42/mod.info").read_bytes(), b"name=Example\n")
+                self.assertEqual(json.loads((stage / "created-item.json").read_bytes()),
+                                 {"app_id": "108600", "item_id": item})
+
+    def test_folder_create_interrupted_after_wait_distinguishes_creation_from_publication(self):
+        cases = (("0", "normal"), ("7", "write-only"), ("19", "normal"), ("0", "closed"), ("0", "signal-on-read"))
+        for mode, stream in cases:
+            with self.subTest(mode=mode, stream=stream), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                cache = self.isolated_cli(root)
+                workshop = self.zomboid_folder(root)
+                before = (workshop / "workshop.txt").read_bytes()
+                env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
+                       "WORKSHOP_TEST_APP_ID": "108600", "WORKSHOP_TEST_MODE": mode}
+                args = [str(root / "folder.py"), str(workshop), "--create", "--publish",
+                        "--backend", "desktop", "--offline", "--runtime-dir", str(cache)]
+                result = self.interrupted_cli(root, env, root / "receipt", stream, args)
+                self.assertEqual(result.returncode, 130, result)
+                self.assertEqual((workshop / "workshop.txt").read_bytes(), before)
+                self.assertNotIn("published its content", result.stdout)
+                self.assertNotIn("Wrote id=", result.stdout)
+                stage, = (root / ".local/share/steam-workshop-publisher/uploads").glob("workshop-create-*")
+                self.assertEqual((stage / "created-item.json").exists(), mode != "19")
+                if stream == "closed":
+                    continue
+                self.assertNotIn("private-native-error-canary", result.stderr)
+                if mode == "19":
+                    self.assertIn("No new Workshop item ID was confirmed", result.stderr)
+                    self.assertIn("Steam may still have created an item", result.stderr)
+                    self.assertNotIn("4242424242424", result.stderr)
+                else:
+                    self.assertIn("Workshop item 4242424242424 was created", result.stderr)
+                    self.assertIn("without --create", result.stderr)
+                self.assertEqual("Steam confirmed its first update" in result.stderr, mode == "0")
+                self.assertEqual("first update was not confirmed" in result.stderr, mode == "7")
+
     def test_listing_cli_interrupt_after_helper_wait_names_item_before_retry(self):
-        driver = self.listing_interrupt_driver()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             cache = self.isolated_cli(root)
@@ -689,18 +789,7 @@ finally:
                     env = {**os.environ, "HOME": str(root), "USERPROFILE": str(root),
                            "WORKSHOP_TEST_MODE": mode, "WORKSHOP_TEST_APP_ID": "440",
                            "WORKSHOP_TEST_RECORD": str(record)}
-                    stderr = subprocess.PIPE
-                    if closed_stderr:
-                        # A broken descriptor also exercises CPython's final stream flush.
-                        read_end, stderr = os.pipe()
-                        os.close(read_end)
-                    try:
-                        result = subprocess.run([sys.executable, "-c", driver, str(receipt), stream, *args],
-                                                cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr,
-                                                text=True, timeout=15)
-                    finally:
-                        if closed_stderr:
-                            os.close(stderr)
+                    result = self.interrupted_cli(root, env, receipt, stream, args)
                     messages = [line.removeprefix(desktop.RESULT_PREFIX)
                                 for line in receipt.read_text(encoding="utf-8").splitlines()
                                 if line.startswith(desktop.RESULT_PREFIX)]
@@ -751,7 +840,7 @@ finally:
                     for flag, children in (("--require", required), ("--unrequire", unrequired)):
                         args.extend(token for child in children for token in (flag, child))
                     receipt = root / f"receipt-{label}"
-                    driver = ["-c", self.listing_interrupt_driver(), str(receipt), "normal"]
+                    driver = ["-c", self.interrupt_after_wait(), str(receipt), "normal"]
                     interrupted = label == "interrupted"
                     result = subprocess.run(
                         [sys.executable, *(driver if interrupted else []), *args],

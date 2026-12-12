@@ -15,7 +15,7 @@ from content_files import check_names, content_name, content_tree, open_regular,
 from publisher import (DEFAULT_APP_ID, MAX_BYTES, MAX_FILES, MAX_PREVIEW_BYTES, MEMBER_CHUNK_BYTES,
                        add_backend_arguments, add_description_argument, listing_description, listing_tags,
                        listing_title, positive_id, positive_timeout, print_status, publish_content, read_description,
-                       read_notes_file, release_notes, workshop_metadata, workshop_vdf)
+                       read_notes_file, release_notes, workshop_metadata, workshop_vdf, write_diagnostic)
 from session import LOCAL_ROOT
 
 UPLOAD_ROOT = LOCAL_ROOT.parent / "uploads"
@@ -50,6 +50,7 @@ class _FolderStage:
             self.path = Path(tempfile.mkdtemp(prefix=prefix, dir=upload_root))
         else:
             self.path = Path(tempfile.mkdtemp(prefix=prefix))
+        self.creation_receipt = self.path / "created-item.json" if self.creating else None
         return self
 
     @contextmanager
@@ -66,10 +67,11 @@ class _FolderStage:
             return
         caution = ("If Steam received the request, it may still be reading these files." if self.creating
                    else "Steam may still be reading these files.")
-        creation = " If Steam created an item, publish to it instead of running --create again." if self.creating else ""
-        print(f"Upload snapshot retained at {self.path}. {caution} "
-              f"Check the Workshop item and upload status before retrying or removing this directory.{creation}",
-              file=sys.stderr, flush=True)
+        creation = ""
+        if self.creating and not os.path.lexists(self.creation_receipt):
+            creation = " If Steam created an item, publish to it instead of running --create again."
+        write_diagnostic(f"Upload snapshot retained at {self.path}. {caution} "
+                         f"Check the Workshop item and upload status before retrying or removing this directory.{creation}")
 
 
 def content_source(path: Path, app_id: str | None, item_id: str | None) -> tuple[Path, str, str]:
@@ -231,7 +233,7 @@ def create_folder(path: Path, notes: str, publish: bool, *, backend: str | None 
         print("Using the existing desktop Steam session; no separate login or SteamCMD fallback.", flush=True)
         with stage.handoff():
             result = run(app_id, content=content, notes=notes, runtime=runtime_dir, offline=offline,
-                         timeout=timeout, create=True, **listing)
+                         timeout=timeout, create=True, creation_receipt=stage.creation_receipt, **listing)
             item_id = positive_id(result.get("item_id"), 64, "The new Workshop item")
         metadata = root / "workshop.txt"
         confirmation = (f"Created Workshop item {item_id} and published its content: "
